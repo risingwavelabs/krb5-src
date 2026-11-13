@@ -86,9 +86,10 @@ fn build(metadata: &Metadata) {
         let mut cppflags = env::var("CPPFLAGS").ok().unwrap_or_else(String::new);
         let mut cflags = env::var("CFLAGS").ok().unwrap_or_else(String::new);
 
-        // Some platforms require that we explicitly request
-        // position-independent code in our static libraries.
-        cflags += " -fPIC";
+        // Kerberos 1.19.2 uses pre-C23 function declarations. Keep the dialect
+        // local to this build instead of changing CFLAGS for other crates.
+        // Static libraries also need position-independent code.
+        cflags += " -std=gnu17 -fPIC";
 
         // If OpenSSL has been vendored, point libkrb5 at the vendored headers.
         if let Ok(openssl_root) = env::var("DEP_OPENSSL_ROOT") {
