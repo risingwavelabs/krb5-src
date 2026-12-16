@@ -102,10 +102,7 @@ static int bt_rseq_prev(BTREE *, EPG *);
  *	RET_ERROR, RET_SUCCESS or RET_SPECIAL if there's no next key.
  */
 int
-__bt_seq(dbp, key, data, flags)
-	const DB *dbp;
-	DBT *key, *data;
-	u_int flags;
+__bt_seq(const DB *dbp, DBT *key, DBT *data, u_int flags)
 {
 	BTREE *t;
 	EPG e;
@@ -179,11 +176,7 @@ __bt_seq(dbp, key, data, flags)
  *	RET_ERROR, RET_SUCCESS or RET_SPECIAL if there's no next key.
  */
 static int
-__bt_seqset(t, ep, key, flags)
-	BTREE *t;
-	EPG *ep;
-	DBT *key;
-	int flags;
+__bt_seqset(BTREE *t, EPG *ep, DBT *key, int flags)
 {
 	PAGE *h;
 	db_pgno_t pg;
@@ -225,6 +218,10 @@ __bt_seqset(t, ep, key, flags)
 			pg = GETBINTERNAL(h, 0)->pgno;
 			BT_PUSH(t, h->pgno, 0);
 			mpool_put(t->bt_mp, h, 0);
+			if (BT_STACKFULL(t)) {
+				errno = E2BIG;
+				return (RET_ERROR);
+			}
 		}
 		ep->page = h;
 		ep->index = 0;
@@ -249,6 +246,10 @@ __bt_seqset(t, ep, key, flags)
 			pg = GETBINTERNAL(h, NEXTINDEX(h) - 1)->pgno;
 			BT_PUSH(t, h->pgno, NEXTINDEX(h) - 1);
 			mpool_put(t->bt_mp, h, 0);
+			if (BT_STACKFULL(t)) {
+				errno = E2BIG;
+				return (RET_ERROR);
+			}
 		}
 
 		ep->page = h;
@@ -273,10 +274,7 @@ __bt_seqset(t, ep, key, flags)
  *	RET_ERROR, RET_SUCCESS or RET_SPECIAL if there's no next key.
  */
 static int
-__bt_seqadv(t, ep, flags)
-	BTREE *t;
-	EPG *ep;
-	int flags;
+__bt_seqadv(BTREE *t, EPG *ep, int flags)
 {
 	CURSOR *c;
 	PAGE *h;
@@ -495,11 +493,7 @@ bt_rseq_prev(BTREE *t, EPG *ep)
  *	or RET_SPECIAL if no such key exists.
  */
 static int
-__bt_first(t, key, erval, exactp)
-	BTREE *t;
-	const DBT *key;
-	EPG *erval;
-	int *exactp;
+__bt_first(BTREE *t, const DBT *key, EPG *erval, int *exactp)
 {
 	PAGE *h, *hprev;
 	EPG *ep, save;
@@ -596,10 +590,7 @@ __bt_first(t, key, erval, exactp)
  *  index:	page index
  */
 void
-__bt_setcur(t, pgno, idx)
-	BTREE *t;
-	db_pgno_t pgno;
-	u_int idx;
+__bt_setcur(BTREE *t, db_pgno_t pgno, u_int idx)
 {
 	/* Lose any already deleted key. */
 	if (t->bt_cursor.key.data != NULL) {

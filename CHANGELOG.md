@@ -9,6 +9,9 @@ Versioning].
 
 ## [Unreleased] <!-- #release:date -->
 
+* Upgrade to libkrb5 v1.22.4.
+* Use the standard library to start the native build without waiting for Rust build dependencies.
+
 ## [0.3.4] - 2024-10-04
 
 * When cross compiling, use the compiler and archiver specified in the

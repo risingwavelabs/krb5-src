@@ -29,6 +29,11 @@
 #include <string.h>
 #include <assert.h>
 
+/* See create_reselection_cred(). */
+#include "k5-int.h"
+#include <mglueP.h>
+#include <gssapiP_spnego.h>
+
 #include "common.h"
 
 static gss_OID_desc mech_krb5_wrong = {
@@ -192,10 +197,69 @@ test_mskrb_oid(gss_name_t tname, gss_cred_id_t acred)
     free(stok.value);
 }
 
+/* Exercise the limits on the maximum size of the NegTokenInit mechTypes field
+ * and the maximum number of elements. */
+static void
+test_long_mech_set(void)
+{
+    OM_uint32 major, minor;
+    gss_buffer_desc atok = GSS_C_EMPTY_BUFFER, stok;
+    gss_ctx_id_t actx = GSS_C_NO_CONTEXT;
+    uint8_t *tok, bigoid[138] = { 0x06, 0x81, 0x87, 0x2A };
+    size_t len, i;
+
+    /* Make a sequence of 33 copies of OID 1.2, exceeding the limit of 32
+     * mechs. */
+    len = 33 * 3;
+    tok = malloc(len);
+    assert(tok != NULL);
+    for (i = 0; i < 33; i++)
+        memcpy(tok + 3 * i, "\x06\x01\x2a", 3);
+    der_wrap(0x30, &tok, &len); /* SEQUENCE */
+    /* Wrap it in the tags for a SPNEGO token. */
+    der_wrap(0xA0, &tok, &len); /* [0] (mechTypes) */
+    der_wrap(0x30, &tok, &len); /* SEQUENCE */
+    der_wrap(0xA0, &tok, &len); /* [0] (negTokenInit) */
+    /* Frame it for a GSS initial context token with the SPNEGO OID. */
+    prepend("\x06\x06\x2b\x06\x01\x05\x05\x02", 8, &tok, &len);
+    der_wrap(0x60, &tok, &len);
+    stok.value = tok;
+    stok.length = len;
+    /* Check that the token isn't accepted. */
+    major = gss_accept_sec_context(&minor, &actx, NULL, &stok,
+                                   GSS_C_NO_CHANNEL_BINDINGS, NULL,
+                                   NULL, &atok, NULL, NULL, NULL);
+    free(tok);
+    assert(major == GSS_S_FAILURE || major == GSS_S_DEFECTIVE_TOKEN);
+    gss_release_buffer(&minor, &atok);
+
+    /* Repeat for a sequence of 30 OIDs of length 138, exceeding the limit of
+     * 4096 bytes. */
+    len = 30 * sizeof(bigoid);
+    tok = malloc(len);
+    assert(tok != NULL);
+    for (i = 0; i < 30; i++)
+        memcpy(tok + i * sizeof(bigoid), bigoid, sizeof(bigoid));
+    der_wrap(0x30, &tok, &len); /* SEQUENCE */
+    der_wrap(0xA0, &tok, &len); /* [0] (mechTypes) */
+    der_wrap(0x30, &tok, &len); /* SEQUENCE */
+    der_wrap(0xA0, &tok, &len); /* [0] (negTokenInit) */
+    prepend("\x06\x06\x2b\x06\x01\x05\x05\x02", 8, &tok, &len);
+    der_wrap(0x60, &tok, &len);
+    stok.value = tok;
+    stok.length = len;
+    major = gss_accept_sec_context(&minor, &actx, NULL, &stok,
+                                   GSS_C_NO_CHANNEL_BINDINGS, NULL,
+                                   NULL, &atok, NULL, NULL, NULL);
+    free(tok);
+    assert(major == GSS_S_FAILURE || major == GSS_S_DEFECTIVE_TOKEN);
+    gss_release_buffer(&minor, &atok);
+}
+
 /* Check that we return a compatibility NegTokenInit2 message containing
  * NegHints for an empty initiator token. */
 static void
-test_neghints()
+test_neghints(void)
 {
     OM_uint32 major, minor;
     gss_buffer_desc itok = GSS_C_EMPTY_BUFFER, atok;
@@ -228,6 +292,47 @@ test_neghints()
     (void)gss_delete_sec_context(&minor, &actx, NULL);
 }
 
+/*
+ * There is currently no API to create a SPNEGO credential supporting multiple
+ * mechanisms unless a third-party mechanism is configured in the mechs file;
+ * the default credential contains only krb5 (after tickets #8021 and #8217)
+ * and a SPNEGO cred cannot be created from an existing union cred.  Using
+ * internal structures, create a two-mechanism initiator cred so that we can
+ * test reselection.
+ */
+static gss_cred_id_t
+create_reselection_cred(void)
+{
+    OM_uint32 major, minor;
+    gss_OID_desc mlist[2] = { mech_krb5, mech_iakerb };
+    gss_OID_set_desc mechs = { 2, mlist };
+    gss_cred_id_t cred;
+    spnego_gss_cred_id_t scred;
+    gss_union_cred_t ucred;
+
+    major = gss_acquire_cred(&minor, GSS_C_NO_NAME, GSS_C_INDEFINITE,
+                             &mechs, GSS_C_INITIATE, &cred, NULL, NULL);
+    check_gsserr("gss_acquire_cred(reslection)", major, minor);
+
+    scred = calloc(1, sizeof(*scred));
+    assert(scred != NULL);
+    scred->mcred = cred;
+
+    ucred = calloc(1, sizeof(*ucred));
+    assert(ucred != NULL);
+    ucred->loopback = ucred;
+    ucred->count = 1;
+    ucred->mechs_array = calloc(1, sizeof(*ucred->mechs_array));
+    ucred->cred_array = calloc(1, sizeof(*ucred->cred_array));
+    assert(ucred->mechs_array != NULL && ucred->cred_array != NULL);
+    ucred->mechs_array[0].elements = malloc(mech_spnego.length);
+    assert(ucred->mechs_array[0].elements != NULL);
+    g_OID_copy(&ucred->mechs_array[0], &mech_spnego);
+    ucred->cred_array[0] = (gss_cred_id_t)scred;
+
+    return (gss_cred_id_t)ucred;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -254,19 +359,7 @@ main(int argc, char *argv[])
     }
 
     /* Get default initiator cred. */
-    major = gss_acquire_cred(&minor, GSS_C_NO_NAME, GSS_C_INDEFINITE,
-                             &mechset_spnego, GSS_C_INITIATE,
-                             &initiator_cred_handle, NULL, NULL);
-    check_gsserr("gss_acquire_cred(initiator)", major, minor);
-
-    /*
-     * The following test is designed to exercise SPNEGO reselection on the
-     * client and server.  Unfortunately, it no longer does so after tickets
-     * #8217 and #8021, since SPNEGO now only acquires a single krb5 cred and
-     * there is no way to expand the underlying creds with gss_set_neg_mechs().
-     * To fix this we need gss_acquire_cred_with_cred() or some other way to
-     * turn a cred with a specifically requested mech set into a SPNEGO cred.
-     */
+    initiator_cred_handle = create_reselection_cred();
 
     /* Make the initiator prefer IAKERB and offer krb5 as an alternative. */
     pref_oids[0] = mech_iakerb;
@@ -301,6 +394,7 @@ main(int argc, char *argv[])
     test_mskrb_oid(target_name, GSS_C_NO_CREDENTIAL);
 
     test_neghints();
+    test_long_mech_set();
 
     (void)gss_delete_sec_context(&minor, &initiator_context, NULL);
     (void)gss_delete_sec_context(&minor, &acceptor_context, NULL);

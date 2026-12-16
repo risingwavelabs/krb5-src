@@ -37,9 +37,8 @@
 /*
  * Free a kt_list
  */
-krb5_error_code ktutil_free_kt_list(context, list)
-    krb5_context context;
-    krb5_kt_list list;
+krb5_error_code
+ktutil_free_kt_list(krb5_context context, krb5_kt_list list)
 {
     krb5_kt_list lp, prev;
     krb5_error_code retval = 0;
@@ -60,10 +59,8 @@ krb5_error_code ktutil_free_kt_list(context, list)
  * Delete a numbered entry in a kt_list.  Takes a pointer to a kt_list
  * in case head gets deleted.
  */
-krb5_error_code ktutil_delete(context, list, idx)
-    krb5_context context;
-    krb5_kt_list *list;
-    int idx;
+krb5_error_code
+ktutil_delete(krb5_context context, krb5_kt_list *list, int idx)
 {
     krb5_kt_list lp, prev;
     int i;
@@ -138,16 +135,10 @@ get_etype_info(krb5_context context, krb5_principal princ, int fetch,
  * password or key.  If the keytab list is NULL, allocate a new
  * one first.
  */
-krb5_error_code ktutil_add(context, list, princ_str, fetch, kvno,
-                           enctype_str, use_pass, salt_str)
-    krb5_context context;
-    krb5_kt_list *list;
-    char *princ_str;
-    int fetch;
-    krb5_kvno kvno;
-    char *enctype_str;
-    int use_pass;
-    char *salt_str;
+krb5_error_code
+ktutil_add(krb5_context context, krb5_kt_list *list, char *princ_str,
+           int fetch, krb5_kvno kvno, char *enctype_str, int use_pass,
+           char *salt_str)
 {
     krb5_keytab_entry *entry = NULL;
     krb5_kt_list lp, *last;
@@ -162,7 +153,7 @@ krb5_error_code ktutil_add(context, list, princ_str, fetch, kvno,
     char promptstr[1024];
     char *princ_full = NULL;
     uint8_t *keybytes;
-    size_t keylen;
+    size_t keylen, len;
     unsigned int pwsize = BUFSIZ;
 
     retval = krb5_parse_name(context, princ_str, &princ);
@@ -212,17 +203,17 @@ krb5_error_code ktutil_add(context, list, princ_str, fetch, kvno,
         entry->key = key;
     } else {
         printf(_("Key for %s (hex): "), princ_full);
-        fgets(buf, BUFSIZ, stdin);
-        /*
-         * We need to get rid of the trailing '\n' from fgets.
-         * If we have an even number of hex digits (as we should),
-         * write a '\0' over the '\n'.  If for some reason we have
-         * an odd number of hex digits, force an even number of hex
-         * digits by writing a '0' into the last position (the string
-         * will still be null-terminated).
-         */
-        buf[strlen(buf) - 1] = strlen(buf) % 2 ? '\0' : '0';
-        if (strlen(buf) == 0) {
+        if (fgets(buf, sizeof(buf), stdin) == NULL)
+            buf[0] = '\0';
+        /* Strip the trailing newline; pad an odd number of hex digits. */
+        len = strcspn(buf, "\n");
+        if (len % 2 && len + 1 < sizeof(buf)) {
+            buf[len] = '0';
+            buf[len + 1] = '\0';
+        } else {
+            buf[len] = '\0';
+        }
+        if (*buf == '\0') {
             fprintf(stderr, _("addent: Error reading key.\n"));
             retval = 0;
             goto cleanup;
@@ -256,7 +247,8 @@ krb5_error_code ktutil_add(context, list, princ_str, fetch, kvno,
     *last = lp;
 
 cleanup:
-    krb5_kt_free_entry(context, entry);
+    krb5_free_keytab_entry_contents(context, entry);
+    free(entry);
     zapfree(password.data, password.length);
     krb5_free_data_contents(context, &salt);
     krb5_free_data_contents(context, &params);
@@ -268,10 +260,8 @@ cleanup:
  * Read in a keytab and append it to list.  If list starts as NULL,
  * allocate a new one if necessary.
  */
-krb5_error_code ktutil_read_keytab(context, name, list)
-    krb5_context context;
-    char *name;
-    krb5_kt_list *list;
+krb5_error_code
+ktutil_read_keytab(krb5_context context, char *name, krb5_kt_list *list)
 {
     krb5_kt_list lp = NULL, tail = NULL, back = NULL;
     krb5_keytab kt;
@@ -343,10 +333,8 @@ close_kt:
 /*
  * Takes a kt_list and writes it to the named keytab.
  */
-krb5_error_code ktutil_write_keytab(context, list, name)
-    krb5_context context;
-    krb5_kt_list list;
-    char *name;
+krb5_error_code
+ktutil_write_keytab(krb5_context context, krb5_kt_list list, char *name)
 {
     krb5_kt_list lp;
     krb5_keytab kt;

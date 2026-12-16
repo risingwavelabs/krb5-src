@@ -696,10 +696,8 @@ k5_json_encode(k5_json_value val, char **json_out)
         k5_buf_free(&buf);
         return ret;
     }
-    if (k5_buf_status(&buf) != 0)
-        return ENOMEM;
-    *json_out = buf.data;
-    return 0;
+    *json_out = k5_buf_cstring(&buf);
+    return (*json_out == NULL) ? ENOMEM : 0;
 }
 
 /*** JSON decoding ***/
@@ -1038,6 +1036,8 @@ parse_value(struct decode_ctx *ctx, k5_json_value *val_out)
         if (ctx->depth-- == 1)
             return EINVAL;
         ret = parse_array(ctx, &array);
+        if (ret)
+            return ret;
         ctx->depth++;
         *val_out = array;
     } else if (is_digit(*ctx->p) || *ctx->p == '-') {

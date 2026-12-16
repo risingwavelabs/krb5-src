@@ -419,12 +419,10 @@ kau_j_tgs_u2u(const krb5_boolean ev_success, krb5_audit_state *state,
             goto error;
     }
     /* Client in the second ticket. */
-    if (req != NULL) {
-        ret = princ_to_value(req->second_ticket[0]->enc_part2->client,
-                             obj, AU_REQ_U2U_USER);
-        if (ret)
-            goto error;
-    }
+    ret = princ_to_value(req->second_ticket[0]->enc_part2->client,
+                         obj, AU_REQ_U2U_USER);
+    if (ret)
+        goto error;
     /* Enctype of a session key of the second ticket. */
     ret = int32_to_value(req->second_ticket[0]->enc_part2->session->enctype,
                          obj, AU_SRV_ETYPE);
@@ -632,6 +630,17 @@ addr_to_obj(krb5_address *a, k5_json_object obj)
         ret = k5_json_object_set(obj, AU_IP, arr);
         if (ret)
             goto error;
+    } else if (a->addrtype == ADDRTYPE_UNIXSOCK) {
+        k5_json_string str = NULL;
+
+        ret = k5_json_string_create_len(a->contents, a->length, &str);
+        if (ret)
+            return ret;
+
+        ret = k5_json_object_set(obj, AU_PATH, str);
+        k5_json_release(str);
+        if (ret)
+            goto error;
     }
 
 error:
@@ -748,9 +757,8 @@ req_to_value(krb5_kdc_req *req, const krb5_boolean ev_success,
             if (ret)
                 goto error;
             ret = addr_to_obj(req->addresses[i], tmpa);
-            if (ret)
-                goto error;
-            ret = k5_json_array_add(arra, tmpa);
+            if (!ret)
+                ret = k5_json_array_add(arra, tmpa);
             k5_json_release(tmpa);
             if (ret)
                 goto error;

@@ -101,7 +101,10 @@ typedef _W64 int         ssize_t;
 #endif
 #endif /* KRB5_SYSTYPES__ */
 
+#ifndef MAXHOSTNAMELEN
 #define MAXHOSTNAMELEN  512
+#endif
+
 #ifndef MAXPATHLEN
 #define MAXPATHLEN      256            /* Also for Windows temp files */
 #endif
@@ -231,6 +234,10 @@ HINSTANCE get_lib_instance(void);
 
 #ifndef KRB5_CALLCONV_C
 #define KRB5_CALLCONV_C
+#endif
+
+#ifndef PKCS11_MODNAME
+#define PKCS11_MODNAME "C:\\Program Files\\OpenSC Project\\OpenSC\\pkcs11\\opensc-pkcs11.dll"
 #endif
 
 #endif /* _KRB5_WIN_MAC_H */

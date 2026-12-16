@@ -20,6 +20,9 @@
 /* Define if __attribute__((constructor)) works */
 #undef CONSTRUCTOR_ATTR_WORKS
 
+/* Define to use OpenSSL crypto library */
+#undef CRYPTO_OPENSSL
+
 /* Define to default ccache name */
 #undef DEFCCNAME
 
@@ -50,9 +53,6 @@
 
 /* Define as return type of endrpcent */
 #undef ENDRPCENT_TYPE
-
-/* Define if Fortuna PRNG is selected */
-#undef FORTUNA
 
 /* Define to the type of elements in the array set by `getgroups'. Usually
    this is either `int' or `gid_t'. */
@@ -121,9 +121,6 @@
 /* Define if cmocka library is available. */
 #undef HAVE_CMOCKA
 
-/* Define to 1 if you have the `compile' function. */
-#undef HAVE_COMPILE
-
 /* Define if com_err has compatible gettext support */
 #undef HAVE_COM_ERR_INTL
 
@@ -153,6 +150,9 @@
 /* Define to 1 if you have the <errno.h> header file. */
 #undef HAVE_ERRNO_H
 
+/* Define to 1 if you have the `EVP_PKEY_get_bn_param' function. */
+#undef HAVE_EVP_PKEY_GET_BN_PARAM
+
 /* Define to 1 if you have the `explicit_bzero' function. */
 #undef HAVE_EXPLICIT_BZERO
 
@@ -179,6 +179,9 @@
 
 /* Define to 1 if you have the `getcwd' function. */
 #undef HAVE_GETCWD
+
+/* Define to 1 if you have the `getentropy' function. */
+#undef HAVE_GETENTROPY
 
 /* Define to 1 if you have the `getenv' function. */
 #undef HAVE_GETENV
@@ -306,9 +309,6 @@
 /* Define to 1 if you have the `ns_name_uncompress' function. */
 #undef HAVE_NS_NAME_UNCOMPRESS
 
-/* Define if OpenSSL supports cms. */
-#undef HAVE_OPENSSL_CMS
-
 /* Define to 1 if you have the <paths.h> header file. */
 #undef HAVE_PATHS_H
 
@@ -342,18 +342,6 @@
 /* Define if building with GNU Readline. */
 #undef HAVE_READLINE
 
-/* Define if regcomp exists and functions */
-#undef HAVE_REGCOMP
-
-/* Define to 1 if you have the `regexec' function. */
-#undef HAVE_REGEXEC
-
-/* Define to 1 if you have the <regexpr.h> header file. */
-#undef HAVE_REGEXPR_H
-
-/* Define to 1 if you have the <regex.h> header file. */
-#undef HAVE_REGEX_H
-
 /* Define to 1 if you have the `res_nclose' function. */
 #undef HAVE_RES_NCLOSE
 
@@ -368,12 +356,6 @@
 
 /* Define to 1 if you have the `res_search' function */
 #undef HAVE_RES_SEARCH
-
-/* Define to 1 if you have the `re_comp' function. */
-#undef HAVE_RE_COMP
-
-/* Define to 1 if you have the `re_exec' function. */
-#undef HAVE_RE_EXEC
 
 /* Define to 1 if you have the <sasl/sasl.h> header file. */
 #undef HAVE_SASL_SASL_H
@@ -443,9 +425,6 @@
 
 /* Define to 1 if you have the <stdlib.h> header file. */
 #undef HAVE_STDLIB_H
-
-/* Define to 1 if you have the `step' function. */
-#undef HAVE_STEP
 
 /* Define to 1 if you have the `strchr' function. */
 #undef HAVE_STRCHR
@@ -524,6 +503,9 @@
 /* Define to 1 if you have the <sys/param.h> header file. */
 #undef HAVE_SYS_PARAM_H
 
+/* Define to 1 if you have the <sys/random.h> header file. */
+#undef HAVE_SYS_RANDOM_H
+
 /* Define to 1 if you have the <sys/select.h> header file. */
 #undef HAVE_SYS_SELECT_H
 
@@ -544,12 +526,6 @@
 
 /* Define to 1 if you have the <sys/uio.h> header file. */
 #undef HAVE_SYS_UIO_H
-
-/* Define if tcl.h found */
-#undef HAVE_TCL_H
-
-/* Define if tcl/tcl.h found */
-#undef HAVE_TCL_TCL_H
 
 /* Define to 1 if you have the `timegm' function. */
 #undef HAVE_TIMEGM
@@ -614,6 +590,9 @@
 /* Define if the KDC should return only vague error codes to clients */
 #undef KRBCONF_VAGUE_ERRORS
 
+/* Define if library unloading is prevented */
+#undef LIB_UNLOAD_PREVENTED
+
 /* define if the system header files are missing prototype for daemon() */
 #undef NEED_DAEMON_PROTO
 
@@ -642,9 +621,6 @@
 /* Define if references to pthread routines should be non-weak. */
 #undef NO_WEAK_PTHREADS
 
-/* Define if lex produes code with yylineno */
-#undef NO_YYLINENO
-
 /* Define to the address where bug reports for this package should be sent. */
 #undef PACKAGE_BUGREPORT
 
@@ -663,14 +639,14 @@
 /* Define to the version of this package. */
 #undef PACKAGE_VERSION
 
+/* Default PKCS11 module name */
+#undef PKCS11_MODNAME
+
 /* Define if setjmp indicates POSIX interface */
 #undef POSIX_SETJMP
 
 /* Define if POSIX signal handling is used */
 #undef POSIX_SIGNALS
-
-/* Define if POSIX signal handlers are used */
-#undef POSIX_SIGTYPE
 
 /* Define if termios.h exists and tcsetattr exists */
 #undef POSIX_TERMIOS
@@ -678,9 +654,6 @@
 /* Define to necessary symbol if this constant uses a non-standard name on
    your system. */
 #undef PTHREAD_CREATE_JOINABLE
-
-/* Define as the return type of signal handlers (`int' or `void'). */
-#undef RETSIGTYPE
 
 /* Define as return type of setrpcent */
 #undef SETRPCENT_TYPE
@@ -708,15 +681,14 @@
 /* Define if sys_errlist is defined in errno.h */
 #undef SYS_ERRLIST_DECLARED
 
-/* Define to 1 if you can safely include both <sys/time.h> and <time.h>. This
-   macro is obsolete. */
-#undef TIME_WITH_SYS_TIME
-
 /* Define if no TLS implementation is selected */
 #undef TLS_IMPL_NONE
 
 /* Define if TLS implementation is OpenSSL */
 #undef TLS_IMPL_OPENSSL
+
+/* Define to build macOS CCAPI client */
+#undef USE_CCAPI_MACOS
 
 /* Define if you have dirent.h functionality */
 #undef USE_DIRENT_H
@@ -739,10 +711,6 @@
 /* Define if wait takes int as a argument */
 #undef WAIT_USES_INT
 
-/* Define to 1 if `lex' declares `yytext' as a `char *' by default, not a
-   `char[]'. */
-#undef YYTEXT_POINTER
-
 /* Define to enable extensions in glibc */
 #undef _GNU_SOURCE
 
@@ -760,9 +728,6 @@
 #ifndef __cplusplus
 #undef inline
 #endif
-
-/* Define krb5_sigtype to type of signal handler */
-#undef krb5_sigtype
 
 /* Define to `int' if <sys/types.h> does not define. */
 #undef mode_t
