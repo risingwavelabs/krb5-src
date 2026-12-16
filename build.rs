@@ -17,9 +17,7 @@ use std::env;
 use std::fs;
 #[cfg(unix)]
 use std::io::{stderr, Write};
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -68,6 +66,36 @@ fn run(cmd: &mut Command) {
     assert!(status.success(), "{:?} failed with {}", cmd, status);
 }
 
+fn validate_prebuilt(prefix: &Path, install_dir: &Path, stamp: &str) {
+    assert!(
+        prefix.is_absolute(),
+        "KRB5_SRC_PREBUILT must be an absolute path"
+    );
+    assert_ne!(
+        prefix, install_dir,
+        "use a separate copy of the install directory"
+    );
+    println!("cargo:rerun-if-changed={}", prefix.display());
+    let id = fs::read_to_string(prefix.join(".krb5-src"))
+        .expect("KRB5_SRC_PREBUILT must contain a completed krb5-src install");
+    assert_eq!(id, stamp, "incompatible KRB5_SRC_PREBUILT");
+    for file in [
+        "include/krb5.h",
+        "include/gssapi/gssapi.h",
+        "lib/libgssapi_krb5.a",
+        "lib/libkrb5.a",
+        "lib/libk5crypto.a",
+        "lib/libcom_err.a",
+        "lib/libkrb5support.a",
+    ] {
+        assert!(
+            prefix.join(file).is_file(),
+            "missing {} in KRB5_SRC_PREBUILT",
+            file
+        );
+    }
+}
+
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let metadata = Metadata {
@@ -77,9 +105,47 @@ fn main() {
         install_dir: out_dir.join("install"),
     };
 
+    // Only local default-feature dev builds may use a developer-supplied install.
+    let local_dev = cfg!(unix)
+        && metadata.host == metadata.target
+        && env::var("PROFILE").as_deref() == Ok("debug")
+        && !cfg!(any(
+            feature = "nls",
+            feature = "binaries",
+            feature = "openssl-sys"
+        ));
+    let stamp = format!(
+        "MIT krb5 {} {}",
+        include_str!("krb5/VERSION").trim(),
+        metadata.target
+    );
+    if local_dev {
+        println!("cargo:rerun-if-env-changed=KRB5_SRC_PREBUILT");
+        if let Some(prefix) = env::var_os("KRB5_SRC_PREBUILT") {
+            let prefix = PathBuf::from(prefix);
+            validate_prebuilt(&prefix, &metadata.install_dir, &stamp);
+            println!("cargo:root={}", prefix.display());
+            return;
+        }
+        println!("cargo:rerun-if-changed=krb5/src");
+        for name in &[
+            "CC",
+            "AR",
+            "CPPFLAGS",
+            "CFLAGS",
+            "SDKROOT",
+            "MACOSX_DEPLOYMENT_TARGET",
+        ] {
+            println!("cargo:rerun-if-env-changed={}", name);
+        }
+    }
+
     fs::create_dir_all(&metadata.build_dir).expect("failed to create build dir");
     fs::create_dir_all(&metadata.install_dir).expect("failed to create install dir");
     build(&metadata);
+    if local_dev {
+        fs::write(metadata.install_dir.join(".krb5-src"), stamp).expect("write install identity");
+    }
 
     println!("cargo:root={}", metadata.install_dir.display());
 }

@@ -11,6 +11,7 @@ Versioning].
 
 * Upgrade to libkrb5 v1.22.4.
 * Use the standard library to start the native build without waiting for Rust build dependencies.
+* Support reusing a local install for native Unix dev builds via `KRB5_SRC_PREBUILT`.
 
 ## [0.3.4] - 2024-10-04
 

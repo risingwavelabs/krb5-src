@@ -26,3 +26,4 @@ rm krb5.tar.gz krb5.tar.gz.asc
 # The release tarball already includes the generated configure script.
 rm -r krb5/doc
 patch -p1 < macos-static.patch
+printf '%s\n' "$version" >krb5/VERSION
