@@ -193,9 +193,13 @@ svcauth_gss_accept_sec_context(struct svc_req *rqst,
 	/* Deserialize arguments. */
 	memset(&recv_tok, 0, sizeof(recv_tok));
 
-	if (!svc_getargs(rqst->rq_xprt, xdr_rpc_gss_init_args,
+	if (!svc_getargs(rqst->rq_xprt, (xdrproc_t)xdr_rpc_gss_init_args,
 			 (caddr_t)&recv_tok))
 		return (FALSE);
+
+	/* Release any prior client name from a previous call. */
+	gss_release_name(&min_stat, &gd->client_name);
+	gd->client_name = GSS_C_NO_NAME;
 
 	gr->gr_major = gss_accept_sec_context(&gr->gr_minor,
 					      &gd->ctx,
@@ -209,13 +213,13 @@ svcauth_gss_accept_sec_context(struct svc_req *rqst,
 					      NULL,
 					      NULL);
 
-	svc_freeargs(rqst->rq_xprt, xdr_rpc_gss_init_args, (caddr_t)&recv_tok);
+	svc_freeargs(rqst->rq_xprt, (xdrproc_t)xdr_rpc_gss_init_args,
+		     (caddr_t)&recv_tok);
 
 	log_status("accept_sec_context", gr->gr_major, gr->gr_minor);
 	if (gr->gr_major != GSS_S_COMPLETE &&
 	    gr->gr_major != GSS_S_CONTINUE_NEEDED) {
 		badauth(gr->gr_major, gr->gr_minor, rqst->rq_xprt);
-		gd->ctx = GSS_C_NO_CONTEXT;
 		goto errout;
 	}
 	gr->gr_ctx.value = "xxxx";
@@ -227,7 +231,6 @@ svcauth_gss_accept_sec_context(struct svc_req *rqst,
 	/* Save client info. */
 	gd->sec.mech = mech;
 	gd->sec.qop = GSS_C_QOP_DEFAULT;
-	gd->sec.svc = gc->gc_svc;
 	gd->seq = gc->gc_seq;
 	gd->win = gr->gr_win;
 
@@ -236,6 +239,8 @@ svcauth_gss_accept_sec_context(struct svc_req *rqst,
 		/* spkm3: no src_name (anonymous) */
 		if(!g_OID_equal(gss_mech_spkm3, mech)) {
 #endif
+		    /* Release any prior name in case we get here twice. */
+		    gss_release_buffer(&min_stat, &gd->cname);
 		    maj_stat = gss_display_name(&min_stat, gd->client_name,
 					    &gd->cname, &gd->sec.mech);
 #ifdef SPKM
@@ -296,7 +301,7 @@ svcauth_gss_validate(struct svc_req *rqst, struct svc_rpc_gss_data *gd, struct r
 	struct opaque_auth	*oa;
 	gss_buffer_desc		 rpcbuf, checksum;
 	OM_uint32		 maj_stat, min_stat, qop_state;
-	u_char			 rpchdr[128];
+	u_char			 rpchdr[32 + MAX_AUTH_BYTES];
 	int32_t			*buf;
 
 	log_debug("in svcauth_gss_validate()");
@@ -314,6 +319,8 @@ svcauth_gss_validate(struct svc_req *rqst, struct svc_rpc_gss_data *gd, struct r
 		return (FALSE);
 
 	buf = (int32_t *)(void *)rpchdr;
+
+	/* Write the 32 first bytes of the header. */
 	IXDR_PUT_LONG(buf, msg->rm_xid);
 	IXDR_PUT_ENUM(buf, msg->rm_direction);
 	IXDR_PUT_LONG(buf, msg->rm_call.cb_rpcvers);
@@ -322,6 +329,7 @@ svcauth_gss_validate(struct svc_req *rqst, struct svc_rpc_gss_data *gd, struct r
 	IXDR_PUT_LONG(buf, msg->rm_call.cb_proc);
 	IXDR_PUT_ENUM(buf, oa->oa_flavor);
 	IXDR_PUT_LONG(buf, oa->oa_length);
+
 	if (oa->oa_length) {
 		memcpy((caddr_t)buf, oa->oa_base, oa->oa_length);
 		buf += RNDUP(oa->oa_length) / sizeof(int32_t);
@@ -379,6 +387,61 @@ svcauth_gss_nextverf(struct svc_req *rqst, u_int num)
 	return (TRUE);
 }
 
+/*
+ * Check an RPCSEC_GSS_DATA or RPCSEC_GSS_DESTROY call: verify its
+ * credential, then take its sequence number and service from it.  Calls
+ * outside the sequence window or already seen are discarded before the
+ * verifier is checked, without changing any state.
+ */
+static enum auth_stat
+svcauth_gss_check_call(struct svc_req *rqst, struct svc_rpc_gss_data *gd,
+		       struct rpc_gss_cred *gc, struct rpc_msg *msg,
+		       bool_t *no_dispatch)
+{
+	uint32_t	offset = 0;
+
+	if (!gd->established)
+		return (RPCSEC_GSS_CREDPROBLEM);
+
+	if (gc->gc_seq > MAXSEQ)
+		return (RPCSEC_GSS_CTXPROBLEM);
+
+	if (gc->gc_seq <= gd->seqlast) {
+		offset = gd->seqlast - gc->gc_seq;
+		if (offset >= gd->win ||
+		    (gd->seqmask & ((uint32_t)1 << offset))) {
+			*no_dispatch = 1;
+			return (RPCSEC_GSS_CTXPROBLEM);
+		}
+	}
+
+	if (!svcauth_gss_validate(rqst, gd, msg))
+		return (RPCSEC_GSS_CREDPROBLEM);
+
+	if (gc->gc_seq > gd->seqlast) {
+		/* Shift the window forward, or empty it if the shift would be
+		 * too far to be defined. */
+		offset = gc->gc_seq - gd->seqlast;
+		if (offset >= gd->win)
+			gd->seqmask = 0;
+		else
+			gd->seqmask <<= offset;
+		gd->seqlast = gc->gc_seq;
+		offset = 0;
+	}
+	gd->seqmask |= (uint32_t)1 << offset;
+	gd->seq = gc->gc_seq;
+
+	/*
+	 * Protect the arguments and results of this call with the service
+	 * named in its credential, which the verifier covers.  The service
+	 * sent during context establishment is not integrity-protected and
+	 * is not used.
+	 */
+	gd->sec.svc = gc->gc_svc;
+	return (AUTH_OK);
+}
+
 enum auth_stat
 gssrpc__svcauth_gss(struct svc_req *rqst, struct rpc_msg *msg,
 	bool_t *no_dispatch)
@@ -389,7 +452,8 @@ gssrpc__svcauth_gss(struct svc_req *rqst, struct rpc_msg *msg,
 	struct svc_rpc_gss_data	*gd;
 	struct rpc_gss_cred	*gc;
 	struct rpc_gss_init_res	 gr;
-	int			 call_stat, offset;
+	enum auth_stat		 auth_stat;
+	int			 call_stat;
 	OM_uint32		 min_stat;
 
 	log_debug("in svcauth_gss()");
@@ -423,6 +487,8 @@ gssrpc__svcauth_gss(struct svc_req *rqst, struct rpc_msg *msg,
 	gc = (struct rpc_gss_cred *)rqst->rq_clntcred;
 	memset(gc, 0, sizeof(*gc));
 
+#define ret_freegc(code) do { retstat = code; goto freegc; } while (0)
+
 	log_debug("calling xdrmem_create()");
 	log_debug("oa_base=%p, oa_length=%u", rqst->rq_cred.oa_base,
 		  rqst->rq_cred.oa_length);
@@ -433,13 +499,11 @@ gssrpc__svcauth_gss(struct svc_req *rqst, struct rpc_msg *msg,
 	if (!xdr_rpc_gss_cred(&xdrs, gc)) {
 		log_debug("xdr_rpc_gss_cred() failed");
 		XDR_DESTROY(&xdrs);
-		return (AUTH_BADCRED);
+		ret_freegc (AUTH_BADCRED);
 	}
 	XDR_DESTROY(&xdrs);
 
 	retstat = AUTH_FAILED;
-
-#define ret_freegc(code) do { retstat = code; goto freegc; } while (0)
 
 	/* Check version. */
 	if (gc->gc_v != RPCSEC_GSS_VERSION)
@@ -450,25 +514,6 @@ gssrpc__svcauth_gss(struct svc_req *rqst, struct rpc_msg *msg,
 	    gc->gc_svc != RPCSEC_GSS_SVC_INTEGRITY &&
 	    gc->gc_svc != RPCSEC_GSS_SVC_PRIVACY)
 		ret_freegc (AUTH_BADCRED);
-
-	/* Check sequence number. */
-	if (gd->established) {
-		if (gc->gc_seq > MAXSEQ)
-			ret_freegc (RPCSEC_GSS_CTXPROBLEM);
-
-		if ((offset = gd->seqlast - gc->gc_seq) < 0) {
-			gd->seqlast = gc->gc_seq;
-			offset = 0 - offset;
-			gd->seqmask <<= offset;
-			offset = 0;
-		} else if ((u_int)offset >= gd->win ||
-			   (gd->seqmask & (1 << offset))) {
-			*no_dispatch = 1;
-			ret_freegc (RPCSEC_GSS_CTXPROBLEM);
-		}
-		gd->seq = gc->gc_seq;
-		gd->seqmask |= (1 << offset);
-	}
 
 	if (gd->established) {
 		rqst->rq_clntname = (char *)gd->client_name;
@@ -486,6 +531,9 @@ gssrpc__svcauth_gss(struct svc_req *rqst, struct rpc_msg *msg,
 		if (!svcauth_gss_acquire_cred(gd))
 			ret_freegc (AUTH_FAILED);
 
+		if (gd->established)
+			ret_freegc (AUTH_FAILED);
+
 		if (!svcauth_gss_accept_sec_context(rqst, &gr))
 			ret_freegc (AUTH_REJECTEDCRED);
 
@@ -495,7 +543,8 @@ gssrpc__svcauth_gss(struct svc_req *rqst, struct rpc_msg *msg,
 		}
 		*no_dispatch = TRUE;
 
-		call_stat = svc_sendreply(rqst->rq_xprt, xdr_rpc_gss_init_res,
+		call_stat = svc_sendreply(rqst->rq_xprt,
+					  (xdrproc_t)xdr_rpc_gss_init_res,
 					  (caddr_t)&gr);
 
 		gss_release_buffer(&min_stat, &gr.gr_token);
@@ -509,8 +558,10 @@ gssrpc__svcauth_gss(struct svc_req *rqst, struct rpc_msg *msg,
 		break;
 
 	case RPCSEC_GSS_DATA:
-		if (!svcauth_gss_validate(rqst, gd, msg))
-			ret_freegc (RPCSEC_GSS_CREDPROBLEM);
+		auth_stat = svcauth_gss_check_call(rqst, gd, gc, msg,
+						   no_dispatch);
+		if (auth_stat != AUTH_OK)
+			ret_freegc (auth_stat);
 
 		if (!svcauth_gss_nextverf(rqst, htonl(gc->gc_seq)))
  			ret_freegc (AUTH_FAILED);
@@ -520,8 +571,10 @@ gssrpc__svcauth_gss(struct svc_req *rqst, struct rpc_msg *msg,
 		if (rqst->rq_proc != NULLPROC)
 			ret_freegc (AUTH_FAILED);		/* XXX ? */
 
-		if (!svcauth_gss_validate(rqst, gd, msg))
-			ret_freegc (RPCSEC_GSS_CREDPROBLEM);
+		auth_stat = svcauth_gss_check_call(rqst, gd, gc, msg,
+						   no_dispatch);
+		if (auth_stat != AUTH_OK)
+			ret_freegc (auth_stat);
 
 		if (!svcauth_gss_nextverf(rqst, htonl(gc->gc_seq)))
 			ret_freegc (AUTH_FAILED);
@@ -544,7 +597,7 @@ gssrpc__svcauth_gss(struct svc_req *rqst, struct rpc_msg *msg,
 	}
 	retstat = AUTH_OK;
 freegc:
-	xdr_free(xdr_rpc_gss_cred, gc);
+	xdr_free((xdrproc_t)xdr_rpc_gss_cred, gc);
 	log_debug("returning %d from svcauth_gss()", retstat);
 	return (retstat);
 }

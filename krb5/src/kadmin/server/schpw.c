@@ -18,8 +18,8 @@
 
 static krb5_error_code
 process_chpw_request(krb5_context context, void *server_handle, char *realm,
-                     krb5_keytab keytab, const krb5_fulladdr *local_addr,
-                     const krb5_fulladdr *remote_addr, krb5_data *req,
+                     krb5_keytab keytab, const struct sockaddr *local_addr,
+                     const struct sockaddr *remote_addr, krb5_data *req,
                      krb5_data *rep)
 {
     krb5_error_code ret;
@@ -33,20 +33,18 @@ process_chpw_request(krb5_context context, void *server_handle, char *realm,
     krb5_ticket *ticket = NULL;
     krb5_replay_data replay;
     krb5_error krberror;
+    krb5_address laddr;
     int numresult;
     char strresult[1024];
     char *clientstr = NULL, *targetstr = NULL;
     const char *errmsg = NULL;
     size_t clen;
     char *cdots;
-    struct sockaddr_storage ss;
-    socklen_t salen;
-    char addrbuf[100];
-    krb5_address *addr = remote_addr->address;
+    char addrbuf[128];
 
     *rep = empty_data();
 
-    if (req->length < 4) {
+    if (req->length < 6) {
         /* either this, or the server is printing bad messages,
            or the caller passed in garbage */
         ret = KRB5KRB_AP_ERR_MODIFIED;
@@ -100,6 +98,12 @@ process_chpw_request(krb5_context context, void *server_handle, char *realm,
 
     ap_req.data = ptr;
     ptr += ap_req.length;
+    if (!krb5_is_ap_req(&ap_req)) {
+        /* Could be a server response to a spoofed request; do not reply. */
+        ret = KRB5KRB_AP_ERR_MODIFIED;
+        numresult = KRB5_KPASSWD_MALFORMED;
+        goto bailout;
+    }
 
     ret = krb5_auth_con_init(context, &auth_context);
     if (ret) {
@@ -151,6 +155,11 @@ process_chpw_request(krb5_context context, void *server_handle, char *realm,
 
     cipher.length = (req->data + req->length) - ptr;
     cipher.data = ptr;
+    if (!krb5_is_krb_priv(&cipher)) {
+        ret = KRB5KRB_AP_ERR_MODIFIED;
+        numresult = KRB5_KPASSWD_MALFORMED;
+        goto bailout;
+    }
 
     /*
      * Don't set a remote address in auth_context before calling krb5_rd_priv,
@@ -222,38 +231,7 @@ process_chpw_request(krb5_context context, void *server_handle, char *realm,
     clen = strlen(clientstr);
     trunc_name(&clen, &cdots);
 
-    switch (addr->addrtype) {
-    case ADDRTYPE_INET: {
-        struct sockaddr_in *sin = ss2sin(&ss);
-
-        sin->sin_family = AF_INET;
-        memcpy(&sin->sin_addr, addr->contents, addr->length);
-        sin->sin_port = htons(remote_addr->port);
-        salen = sizeof(*sin);
-        break;
-    }
-    case ADDRTYPE_INET6: {
-        struct sockaddr_in6 *sin6 = ss2sin6(&ss);
-
-        sin6->sin6_family = AF_INET6;
-        memcpy(&sin6->sin6_addr, addr->contents, addr->length);
-        sin6->sin6_port = htons(remote_addr->port);
-        salen = sizeof(*sin6);
-        break;
-    }
-    default: {
-        struct sockaddr *sa = ss2sa(&ss);
-
-        sa->sa_family = AF_UNSPEC;
-        salen = sizeof(*sa);
-        break;
-    }
-    }
-
-    if (getnameinfo(ss2sa(&ss), salen,
-                    addrbuf, sizeof(addrbuf), NULL, 0,
-                    NI_NUMERICHOST | NI_NUMERICSERV) != 0)
-        strlcpy(addrbuf, "<unprintable>", sizeof(addrbuf));
+    k5_print_addr(remote_addr, addrbuf, sizeof(addrbuf));
 
     if (vno == RFC3244_VERSION) {
         size_t tlen;
@@ -263,11 +241,11 @@ process_chpw_request(krb5_context context, void *server_handle, char *realm,
         if (target == NULL) {
             tlen = clen;
             tdots = cdots;
-            targetp = targetstr;
+            targetp = clientstr;
         } else {
             tlen = strlen(targetstr);
             trunc_name(&tlen, &tdots);
-            targetp = clientstr;
+            targetp = targetstr;
         }
 
         krb5_klog_syslog(LOG_NOTICE, _("setpw request from %s by %.*s%s for "
@@ -281,6 +259,7 @@ process_chpw_request(krb5_context context, void *server_handle, char *realm,
     }
     switch (ret) {
     case KADM5_AUTH_CHANGEPW:
+    case KADM5_PROTECT_KEYS:
         numresult = KRB5_KPASSWD_ACCESSDENIED;
         break;
     case KADM5_AUTH_INITIAL:
@@ -305,6 +284,10 @@ process_chpw_request(krb5_context context, void *server_handle, char *realm,
 
 chpwfail:
 
+    /* Wipe any decrypted data in clear if present, and reuse it for the error
+     * message plaintext. */
+    zapfree(clear.data, clear.length);
+    clear = empty_data();
     ret = alloc_data(&clear, 2 + strlen(strresult));
     if (ret)
         goto bailout;
@@ -319,8 +302,9 @@ chpwfail:
     cipher = empty_data();
 
     if (ap_rep.length) {
-        ret = krb5_auth_con_setaddrs(context, auth_context,
-                                     local_addr->address, NULL);
+        if (k5_sockaddr_to_address(local_addr, FALSE, &laddr) != 0)
+            laddr = k5_addr_directional_accept;
+        ret = krb5_auth_con_setaddrs(context, auth_context, &laddr, NULL);
         if (ret) {
             numresult = KRB5_KPASSWD_HARDERROR;
             strlcpy(strresult,
@@ -430,8 +414,8 @@ bailout:
 
 /* Dispatch routine for set/change password */
 void
-dispatch(void *handle, const krb5_fulladdr *local_addr,
-         const krb5_fulladdr *remote_addr, krb5_data *request, int is_tcp,
+dispatch(void *handle, const struct sockaddr *local_addr,
+         const struct sockaddr *remote_addr, krb5_data *request, int is_tcp,
          verto_ctx *vctx, loop_respond_fn respond, void *arg)
 {
     krb5_error_code ret;

@@ -32,7 +32,6 @@
 #include "kdc_audit.h"
 #include "extern.h"
 #include "policy.h"
-#include "kdc5_err.h"
 #include "kdb_kt.h"
 #include "net-server.h"
 #ifdef HAVE_NETINET_IN_H
@@ -62,7 +61,6 @@ static int nofork = 0;
 static int workers = 0;
 static int time_offset = 0;
 static const char *pid_file = NULL;
-static int rkey_init_done = 0;
 static volatile int signal_received = 0;
 static volatile int sighup_received = 0;
 
@@ -199,7 +197,7 @@ combine(const char *val1, const char *val2, char **val_out)
  */
 static  krb5_error_code
 init_realm(kdc_realm_t * rdp, krb5_pointer aprof, char *realm,
-           char *def_mpname, krb5_enctype def_enctype, char *def_udp_listen,
+           char *def_mpname, krb5_enctype def_enctype, char *def_listen,
            char *def_tcp_listen, krb5_boolean def_manual,
            krb5_boolean def_restrict_anon, char **db_args, char *no_referral,
            char *hostbased)
@@ -262,7 +260,7 @@ init_realm(kdc_realm_t * rdp, krb5_pointer aprof, char *realm,
         /* Try the old kdc_ports configuration option. */
         hierarchy[2] = KRB5_CONF_KDC_PORTS;
         if (krb5_aprof_get_string(aprof, hierarchy, TRUE, &rdp->realm_listen))
-            rdp->realm_listen = strdup(def_udp_listen);
+            rdp->realm_listen = strdup(def_listen);
     }
     if (!rdp->realm_listen) {
         kret = ENOMEM;
@@ -274,12 +272,15 @@ init_realm(kdc_realm_t * rdp, krb5_pointer aprof, char *realm,
         /* Try the old kdc_tcp_ports configuration option. */
         hierarchy[2] = KRB5_CONF_KDC_TCP_PORTS;
         if (krb5_aprof_get_string(aprof, hierarchy, TRUE,
-                                  &rdp->realm_tcp_listen))
+                                  &rdp->realm_tcp_listen) &&
+            def_tcp_listen != NULL) {
+            /* Copy [kdcdefaults] value if one was given. */
             rdp->realm_tcp_listen = strdup(def_tcp_listen);
-    }
-    if (!rdp->realm_tcp_listen) {
-        kret = ENOMEM;
-        goto whoops;
+            if (rdp->realm_tcp_listen == NULL) {
+                kret = ENOMEM;
+                goto whoops;
+            }
+        }
     }
     /* Handle stash file */
     hierarchy[2] = KRB5_CONF_KEY_STASH_FILE;
@@ -333,6 +334,11 @@ init_realm(kdc_realm_t * rdp, krb5_pointer aprof, char *realm,
         goto whoops;
     free(svalue);
     svalue = NULL;
+
+    hierarchy[2] = KRB5_CONF_DISABLE_PAC;
+    if (krb5_aprof_get_boolean(aprof, hierarchy, TRUE,
+                               &rdp->realm_disable_pac))
+        rdp->realm_disable_pac = FALSE;
 
     /*
      * We've got our parameters, now go and setup our realm context.
@@ -409,22 +415,6 @@ init_realm(kdc_realm_t * rdp, krb5_pointer aprof, char *realm,
         goto whoops;
     }
 
-    if (!rkey_init_done) {
-        krb5_data seed;
-        /*
-         * If all that worked, then initialize the random key
-         * generators.
-         */
-
-        seed.length = rdp->realm_mkey.length;
-        seed.data = (char *)rdp->realm_mkey.contents;
-
-        if ((kret = krb5_c_random_add_entropy(rdp->realm_context,
-                                              KRB5_C_RANDSOURCE_TRUSTEDPARTY, &seed)))
-            goto whoops;
-
-        rkey_init_done = 1;
-    }
 whoops:
     /*
      * If we choked, then clean up any dirt we may have dropped on the floor.
@@ -436,28 +426,16 @@ whoops:
     return(kret);
 }
 
-static krb5_sigtype
+static void
 on_monitor_signal(int signo)
 {
     signal_received = signo;
-
-#ifdef POSIX_SIGTYPE
-    return;
-#else
-    return(0);
-#endif
 }
 
-static krb5_sigtype
+static void
 on_monitor_sighup(int signo)
 {
     sighup_received = 1;
-
-#ifdef POSIX_SIGTYPE
-    return;
-#else
-    return(0);
-#endif
 }
 
 /*
@@ -630,62 +608,53 @@ initialize_realms(krb5_context kcontext, int argc, char **argv,
     kdc_realm_t         *rdatap = NULL;
     krb5_boolean        manual = FALSE;
     krb5_boolean        def_restrict_anon;
-    char                *def_udp_listen = NULL;
+    char                *def_listen = NULL;
     char                *def_tcp_listen = NULL;
-    krb5_pointer        aprof = NULL;
+    krb5_pointer        aprof = kcontext->profile;
     const char          *hierarchy[3];
     char                *no_referral = NULL;
     char                *hostbased = NULL;
-    int                  db_args_size = 0;
+    size_t               db_args_size = 0;
     char                **db_args = NULL;
 
     extern char *optarg;
 
-    if (!krb5_aprof_init(DEFAULT_KDC_PROFILE, KDC_PROFILE_ENV, &aprof)) {
-        hierarchy[0] = KRB5_CONF_KDCDEFAULTS;
-        hierarchy[1] = KRB5_CONF_KDC_LISTEN;
-        hierarchy[2] = (char *) NULL;
-        if (krb5_aprof_get_string(aprof, hierarchy, TRUE, &def_udp_listen)) {
-            hierarchy[1] = KRB5_CONF_KDC_PORTS;
-            if (krb5_aprof_get_string(aprof, hierarchy, TRUE, &def_udp_listen))
-                def_udp_listen = NULL;
-        }
-        hierarchy[1] = KRB5_CONF_KDC_TCP_LISTEN;
-        if (krb5_aprof_get_string(aprof, hierarchy, TRUE, &def_tcp_listen)) {
-            hierarchy[1] = KRB5_CONF_KDC_TCP_PORTS;
-            if (krb5_aprof_get_string(aprof, hierarchy, TRUE, &def_tcp_listen))
-                def_tcp_listen = NULL;
-        }
-        hierarchy[1] = KRB5_CONF_KDC_MAX_DGRAM_REPLY_SIZE;
-        if (krb5_aprof_get_int32(aprof, hierarchy, TRUE, &max_dgram_reply_size))
-            max_dgram_reply_size = MAX_DGRAM_SIZE;
-        if (tcp_listen_backlog_out != NULL) {
-            hierarchy[1] = KRB5_CONF_KDC_TCP_LISTEN_BACKLOG;
-            if (krb5_aprof_get_int32(aprof, hierarchy, TRUE,
-                                     tcp_listen_backlog_out))
-                *tcp_listen_backlog_out = DEFAULT_TCP_LISTEN_BACKLOG;
-        }
-        hierarchy[1] = KRB5_CONF_RESTRICT_ANONYMOUS_TO_TGT;
-        if (krb5_aprof_get_boolean(aprof, hierarchy, TRUE, &def_restrict_anon))
-            def_restrict_anon = FALSE;
-        hierarchy[1] = KRB5_CONF_NO_HOST_REFERRAL;
-        if (krb5_aprof_get_string_all(aprof, hierarchy, &no_referral))
-            no_referral = 0;
-        hierarchy[1] = KRB5_CONF_HOST_BASED_SERVICES;
-        if (krb5_aprof_get_string_all(aprof, hierarchy, &hostbased))
-            hostbased = 0;
+    hierarchy[0] = KRB5_CONF_KDCDEFAULTS;
+    hierarchy[1] = KRB5_CONF_KDC_LISTEN;
+    hierarchy[2] = NULL;
+    if (krb5_aprof_get_string(aprof, hierarchy, TRUE, &def_listen)) {
+        hierarchy[1] = KRB5_CONF_KDC_PORTS;
+        if (krb5_aprof_get_string(aprof, hierarchy, TRUE, &def_listen))
+            def_listen = NULL;
     }
+    hierarchy[1] = KRB5_CONF_KDC_TCP_LISTEN;
+    if (krb5_aprof_get_string(aprof, hierarchy, TRUE, &def_tcp_listen)) {
+        hierarchy[1] = KRB5_CONF_KDC_TCP_PORTS;
+        if (krb5_aprof_get_string(aprof, hierarchy, TRUE, &def_tcp_listen))
+            def_tcp_listen = NULL;
+    }
+    hierarchy[1] = KRB5_CONF_KDC_MAX_DGRAM_REPLY_SIZE;
+    if (krb5_aprof_get_int32(aprof, hierarchy, TRUE, &max_dgram_reply_size))
+        max_dgram_reply_size = MAX_DGRAM_SIZE;
+    if (tcp_listen_backlog_out != NULL) {
+        hierarchy[1] = KRB5_CONF_KDC_TCP_LISTEN_BACKLOG;
+        if (krb5_aprof_get_int32(aprof, hierarchy, TRUE,
+                                 tcp_listen_backlog_out))
+            *tcp_listen_backlog_out = DEFAULT_TCP_LISTEN_BACKLOG;
+    }
+    hierarchy[1] = KRB5_CONF_RESTRICT_ANONYMOUS_TO_TGT;
+    if (krb5_aprof_get_boolean(aprof, hierarchy, TRUE, &def_restrict_anon))
+        def_restrict_anon = FALSE;
+    hierarchy[1] = KRB5_CONF_NO_HOST_REFERRAL;
+    if (krb5_aprof_get_string_all(aprof, hierarchy, &no_referral))
+        no_referral = 0;
+    hierarchy[1] = KRB5_CONF_HOST_BASED_SERVICES;
+    if (krb5_aprof_get_string_all(aprof, hierarchy, &hostbased))
+        hostbased = 0;
 
-    if (def_udp_listen == NULL) {
-        def_udp_listen = strdup(DEFAULT_KDC_UDP_PORTLIST);
-        if (def_udp_listen == NULL) {
-            fprintf(stderr, _(" KDC cannot initialize. Not enough memory\n"));
-            exit(1);
-        }
-    }
-    if (def_tcp_listen == NULL) {
-        def_tcp_listen = strdup(DEFAULT_KDC_TCP_PORTLIST);
-        if (def_tcp_listen == NULL) {
+    if (def_listen == NULL) {
+        def_listen = strdup(DEFAULT_KDC_PORTLIST);
+        if (def_listen == NULL) {
             fprintf(stderr, _(" KDC cannot initialize. Not enough memory\n"));
             exit(1);
         }
@@ -720,9 +689,8 @@ initialize_realms(krb5_context kcontext, int argc, char **argv,
             if (!find_realm_data(&shandle, optarg, (krb5_ui_4) strlen(optarg))) {
                 if ((rdatap = (kdc_realm_t *) malloc(sizeof(kdc_realm_t)))) {
                     retval = init_realm(rdatap, aprof, optarg, mkey_name,
-                                        menctype, def_udp_listen,
-                                        def_tcp_listen, manual,
-                                        def_restrict_anon, db_args,
+                                        menctype, def_listen, def_tcp_listen,
+                                        manual, def_restrict_anon, db_args,
                                         no_referral, hostbased);
                     if (retval) {
                         fprintf(stderr, _("%s: cannot initialize realm %s - "
@@ -796,11 +764,9 @@ initialize_realms(krb5_context kcontext, int argc, char **argv,
             pid_file = optarg;
             break;
         case 'p':
-            free(def_udp_listen);
-            free(def_tcp_listen);
-            def_udp_listen = strdup(optarg);
-            def_tcp_listen = strdup(optarg);
-            if (def_udp_listen == NULL || def_tcp_listen == NULL) {
+            free(def_listen);
+            def_listen = strdup(optarg);
+            if (def_listen == NULL) {
                 fprintf(stderr, _(" KDC cannot initialize. Not enough "
                                   "memory\n"));
                 exit(1);
@@ -834,7 +800,7 @@ initialize_realms(krb5_context kcontext, int argc, char **argv,
         }
         if ((rdatap = (kdc_realm_t *) malloc(sizeof(kdc_realm_t)))) {
             retval = init_realm(rdatap, aprof, lrealm, mkey_name, menctype,
-                                def_udp_listen, def_tcp_listen, manual,
+                                def_listen, def_tcp_listen, manual,
                                 def_restrict_anon, db_args, no_referral,
                                 hostbased);
             if (retval) {
@@ -848,8 +814,8 @@ initialize_realms(krb5_context kcontext, int argc, char **argv,
         krb5_free_default_realm(kcontext, lrealm);
     }
 
-    if (def_udp_listen)
-        free(def_udp_listen);
+    if (def_listen)
+        free(def_listen);
     if (def_tcp_listen)
         free(def_tcp_listen);
     if (db_args)
@@ -860,8 +826,6 @@ initialize_realms(krb5_context kcontext, int argc, char **argv,
         free(hostbased);
     if (no_referral)
         free(no_referral);
-    if (aprof)
-        krb5_aprof_finish(aprof);
 
     return;
 }
@@ -871,18 +835,19 @@ write_pid_file(const char *path)
 {
     FILE *file;
     unsigned long pid;
+    int st1, st2;
 
     file = fopen(path, "w");
     if (file == NULL)
         return errno;
-    pid = (unsigned long) getpid();
-    if (fprintf(file, "%ld\n", pid) < 0 || fclose(file) == EOF)
-        return errno;
-    return 0;
+    pid = (unsigned long)getpid();
+    st1 = (fprintf(file, "%ld\n", pid) < 0) ? errno : 0;
+    st2 = (fclose(file) == EOF) ? errno : 0;
+    return st1 ? st1 : st2;
 }
 
 static void
-finish_realms()
+finish_realms(void)
 {
     int i;
 
@@ -924,6 +889,7 @@ int main(int argc, char **argv)
     krb5_error_code     retval;
     krb5_context        kcontext;
     kdc_realm_t *realm;
+    const char *tcp_listen;
     verto_ctx *ctx;
     int tcp_listen_backlog;
     int errout = 0;
@@ -961,8 +927,6 @@ int main(int argc, char **argv)
        com_err to ensure that the error state exists in the context
        known to the krb5_klog callback. */
 
-    initialize_kdc5_error_table();
-
     /*
      * Scan through the argument list
      */
@@ -996,18 +960,17 @@ int main(int argc, char **argv)
     /* Add each realm's listener addresses to the loop. */
     for (i = 0; i < shandle.kdc_numrealms; i++) {
         realm = shandle.kdc_realmlist[i];
-        if (*realm->realm_listen != '\0') {
-            retval = loop_add_udp_address(KRB5_DEFAULT_PORT,
-                                          realm->realm_listen);
-            if (retval)
-                goto net_init_error;
-        }
-        if (*realm->realm_tcp_listen != '\0') {
-            retval = loop_add_tcp_address(KRB5_DEFAULT_PORT,
-                                          realm->realm_tcp_listen);
-            if (retval)
-                goto net_init_error;
-        }
+        retval = loop_add_udp_address(KRB5_DEFAULT_PORT, realm->realm_listen);
+        if (retval)
+            goto net_init_error;
+        retval = loop_add_unix_socket(realm->realm_listen);
+        if (retval)
+            goto net_init_error;
+        tcp_listen = (realm->realm_tcp_listen != NULL) ?
+            realm->realm_tcp_listen : realm->realm_listen;
+        retval = loop_add_tcp_address(KRB5_DEFAULT_PORT, tcp_listen);
+        if (retval)
+            goto net_init_error;
     }
 
     if (workers == 0) {
@@ -1065,7 +1028,6 @@ int main(int argc, char **argv)
     kau_kdc_start(kcontext, TRUE);
 
     verto_run(ctx);
-    loop_free(ctx);
     kau_kdc_stop(kcontext, TRUE);
     krb5_klog_syslog(LOG_INFO, _("shutting down"));
     unload_preauth_plugins(kcontext);
@@ -1079,6 +1041,7 @@ int main(int argc, char **argv)
 #ifndef NOCACHE
     kdc_free_lookaside(kcontext);
 #endif
+    loop_free(ctx);
     krb5_free_context(kcontext);
     return errout;
 }

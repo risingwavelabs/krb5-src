@@ -1,0 +1,44 @@
+diff --git a/krb5/src/configure b/krb5/src/configure
+index b15b127..19a565c 100755
+--- a/krb5/src/configure
++++ b/krb5/src/configure
+@@ -14652,14 +14652,10 @@ case $host in
+   OSX=osx
+   ;;
+ *-*-darwin*)
+-  # macOS 10.6 (Darwin 11) uses the KCM type by default.  macOS 11
+-  # (Darwin 20) uses an xpc-based cache type called XCACHE by default.
+-  # We can access either of these collections via a macos-specific
+-  # implementation of the API cache type.  Build the KCM Mach RPC
+-  # support.
++  # Keep the KCM default from 1.19 for static consumers. The API cache
++  # needs Apple's Kerberos framework, which also exports libkrb5 symbols.
+   OSX=osx
+-  macos_defccname=API:
+-  MACOS_FRAMEWORK="-framework Kerberos"
++  macos_defccname=KCM:
+   ;;
+ *)
+   # This is not macOS; do not build the Mach RPC support and use the
+diff --git a/krb5/src/configure.ac b/krb5/src/configure.ac
+index 4325fae..116415d 100644
+--- a/krb5/src/configure.ac
++++ b/krb5/src/configure.ac
+@@ -1426,14 +1426,10 @@ dnl using AC_DEFINE within the body.
+   OSX=osx
+   ;;
+ *-*-darwin*)
+-  # macOS 10.6 (Darwin 11) uses the KCM type by default.  macOS 11
+-  # (Darwin 20) uses an xpc-based cache type called XCACHE by default.
+-  # We can access either of these collections via a macos-specific
+-  # implementation of the API cache type.  Build the KCM Mach RPC
+-  # support.
++  # Keep the KCM default from 1.19 for static consumers. The API cache
++  # needs Apple's Kerberos framework, which also exports libkrb5 symbols.
+   OSX=osx
+-  macos_defccname=API:
+-  MACOS_FRAMEWORK="-framework Kerberos"
++  macos_defccname=KCM:
+   ;;
+ *)
+   # This is not macOS; do not build the Mach RPC support and use the

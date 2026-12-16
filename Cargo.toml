@@ -17,9 +17,6 @@ links = "krb5-src"
 [dependencies]
 openssl-sys = { version = "0.9.55", optional = true }
 
-[build-dependencies]
-duct = "0.13.3"
-
 [features]
 binaries = []
 nls = []

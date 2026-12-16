@@ -579,14 +579,14 @@ xdr_union(
 	 */
 	for (; choices->proc != NULL_xdrproc_t; choices++) {
 		if (choices->value == dscm)
-			return ((*(choices->proc))(xdrs, unp, LASTUNSIGNED));
+			return choices->proc(xdrs, unp);
 	}
 
 	/*
 	 * no match - execute the default xdr routine if there is one
 	 */
 	return ((dfault == NULL_xdrproc_t) ? FALSE :
-	    (*dfault)(xdrs, unp, LASTUNSIGNED));
+	    (*dfault)(xdrs, unp));
 }
 
 
@@ -670,7 +670,7 @@ xdr_string(XDR *xdrs, char **cpp, u_int maxsize)
 bool_t
 xdr_wrapstring(XDR *xdrs, char **cpp)
 {
-	if (xdr_string(xdrs, cpp, LASTUNSIGNED)) {
+	if (xdr_string(xdrs, cpp, GSSRPC_MAX_ELEMENT_SIZE)) {
 		return (TRUE);
 	}
 	return (FALSE);

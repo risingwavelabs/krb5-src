@@ -119,20 +119,17 @@ parse_hostbased(const char *str, size_t len,
     return 0;
 }
 
-OM_uint32 KRB5_CALLCONV
-krb5_gss_import_name(minor_status, input_name_buffer,
-                     input_name_type, output_name)
-    OM_uint32 *minor_status;
-    gss_buffer_t input_name_buffer;
-    gss_OID input_name_type;
-    gss_name_t *output_name;
+static OM_uint32 KRB5_CALLCONV
+import_name(OM_uint32 *minor_status, gss_buffer_t input_name_buffer,
+            gss_OID input_name_type, krb5_boolean iakerb,
+            gss_name_t *output_name)
 {
     krb5_context context;
     krb5_principal princ = NULL;
     krb5_error_code code;
     unsigned char *cp, *end;
     char *tmp = NULL, *tmp2 = NULL, *service = NULL, *host = NULL, *stringrep;
-    ssize_t    length;
+    size_t     length;
 #ifndef NO_PASSWORD
     struct passwd *pw;
 #endif
@@ -234,7 +231,7 @@ krb5_gss_import_name(minor_status, input_name_buffer,
         } else if (g_OID_equal(input_name_type, gss_nt_exported_name) ||
                    g_OID_equal(input_name_type, GSS_C_NT_COMPOSITE_EXPORT)) {
 #define BOUNDS_CHECK(cp, end, n)                                        \
-            do { if ((end) - (cp) < (n)) goto fail_name; } while (0)
+            do { if ((size_t)((end) - (cp)) < (n)) goto fail_name; } while (0)
             cp = (unsigned char *)tmp;
             end = cp + input_name_buffer->length;
 
@@ -255,14 +252,14 @@ krb5_gss_import_name(minor_status, input_name_buffer,
             if (*cp++ != 0x00)
                 goto fail_name;
             length = *cp++;
-            if (length != (ssize_t)gss_mech_krb5->length+2)
+            if (length != gss_mech_krb5->length + 2)
                 goto fail_name;
 
             BOUNDS_CHECK(cp, end, 2);
             if (*cp++ != 0x06)
                 goto fail_name;
             length = *cp++;
-            if (length != (ssize_t)gss_mech_krb5->length)
+            if (length != gss_mech_krb5->length)
                 goto fail_name;
 
             BOUNDS_CHECK(cp, end, length);
@@ -300,7 +297,8 @@ krb5_gss_import_name(minor_status, input_name_buffer,
                     goto fail_name;
                 cp += length;
             }
-            assert(cp == end);
+            if (cp != end)
+                goto fail_name;
         } else {
             status = GSS_S_BAD_NAMETYPE;
             goto cleanup;
@@ -308,6 +306,9 @@ krb5_gss_import_name(minor_status, input_name_buffer,
 
         /* At this point, stringrep is set, or if not, code is. */
         if (stringrep) {
+            /* For IAKERB, use realm discovery instead of the default realm. */
+            if (iakerb)
+                flags |= KRB5_PRINCIPAL_PARSE_NO_DEF_REALM;
             code = krb5_parse_name_flags(context, stringrep, flags, &princ);
             if (code)
                 goto cleanup;
@@ -343,4 +344,20 @@ cleanup:
     free(service);
     free(host);
     return status;
+}
+
+OM_uint32 KRB5_CALLCONV
+krb5_gss_import_name(OM_uint32 *minor_status, gss_buffer_t input_name_buffer,
+                     gss_OID input_name_type, gss_name_t *output_name)
+{
+    return import_name(minor_status, input_name_buffer, input_name_type, FALSE,
+                       output_name);
+}
+
+OM_uint32 KRB5_CALLCONV
+iakerb_gss_import_name(OM_uint32 *minor_status, gss_buffer_t input_name_buffer,
+                       gss_OID input_name_type, gss_name_t *output_name)
+{
+    return import_name(minor_status, input_name_buffer, input_name_type, TRUE,
+                       output_name);
 }

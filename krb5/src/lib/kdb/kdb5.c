@@ -75,13 +75,13 @@ free_mkey_list(krb5_context context, krb5_keylist_node *mkey_list)
 }
 
 int
-kdb_init_lock_list()
+kdb_init_lock_list(void)
 {
     return k5_mutex_finish_init(&db_lock);
 }
 
 static int
-kdb_lock_list()
+kdb_lock_list(void)
 {
     int err;
     err = CALL_INIT_FUNCTION (kdb_init_lock_list);
@@ -92,14 +92,14 @@ kdb_lock_list()
 }
 
 void
-kdb_fini_lock_list()
+kdb_fini_lock_list(void)
 {
     if (INITIALIZER_RAN(kdb_init_lock_list))
         k5_mutex_destroy(&db_lock);
 }
 
 static void
-kdb_unlock_list()
+kdb_unlock_list(void)
 {
     k5_mutex_unlock(&db_lock);
 }
@@ -315,7 +315,6 @@ copy_vtable(const kdb_vftabl *in, kdb_vftabl *out)
     out->promote_db = in->promote_db;
     out->decrypt_key_data = in->decrypt_key_data;
     out->encrypt_key_data = in->encrypt_key_data;
-    out->sign_authdata = in->sign_authdata;
     out->check_transited_realms = in->check_transited_realms;
     out->check_policy_as = in->check_policy_as;
     out->check_policy_tgs = in->check_policy_tgs;
@@ -325,8 +324,7 @@ copy_vtable(const kdb_vftabl *in, kdb_vftabl *out)
     out->free_principal_e_data = in->free_principal_e_data;
     out->get_s4u_x509_principal = in->get_s4u_x509_principal;
     out->allowed_to_delegate_from = in->allowed_to_delegate_from;
-    out->get_authdata_info = in->get_authdata_info;
-    out->free_authdata_info = in->free_authdata_info;
+    out->issue_pac = in->issue_pac;
 
     /* Set defaults for optional fields. */
     if (out->fetch_master_key == NULL)
@@ -355,7 +353,7 @@ extern kdb_vftabl krb5_ldap_kdb_function_table;
 #endif
 
 static krb5_error_code
-kdb_load_library(krb5_context kcontext, char *lib_name, db_library *libptr)
+load_library(krb5_context kcontext, const char *lib_name, db_library *libptr)
 {
     krb5_error_code status;
     db_library lib;
@@ -398,7 +396,7 @@ static char *db_dl_location[] = DEFAULT_KDB_LIB_PATH;
 #define db_dl_n_locations (sizeof(db_dl_location) / sizeof(db_dl_location[0]))
 
 static krb5_error_code
-kdb_load_library(krb5_context kcontext, char *lib_name, db_library *lib)
+load_library(krb5_context kcontext, const char *lib_name, db_library *lib)
 {
     krb5_error_code status = 0;
     int     ndx;
@@ -498,7 +496,7 @@ clean_n_exit:
 #endif /* end of _KDB5_STATIC_LINK */
 
 static krb5_error_code
-kdb_find_library(krb5_context kcontext, char *lib_name, db_library *lib)
+find_library(krb5_context kcontext, const char *lib_name, db_library *lib)
 {
     /* lock here so that no two threads try to do the same at the same time */
     krb5_error_code status = 0;
@@ -526,7 +524,7 @@ kdb_find_library(krb5_context kcontext, char *lib_name, db_library *lib)
     }
 
     /* module not found. create and add to list */
-    status = kdb_load_library(kcontext, lib_name, lib);
+    status = load_library(kcontext, lib_name, lib);
     if (status)
         goto clean_n_exit;
 
@@ -587,43 +585,52 @@ clean_n_exit:
 }
 
 krb5_error_code
-krb5_db_setup_lib_handle(krb5_context kcontext)
+krb5_db_load_module(krb5_context kcontext, const char *name)
 {
-    char   *library = NULL;
-    krb5_error_code status = 0;
+    krb5_error_code ret;
     db_library lib = NULL;
     kdb5_dal_handle *dal_handle = NULL;
 
-    dal_handle = calloc((size_t) 1, sizeof(kdb5_dal_handle));
-    if (dal_handle == NULL) {
-        status = ENOMEM;
-        goto clean_n_exit;
-    }
+    if (name == NULL)
+        return EINVAL;
+    if (kcontext->dal_handle != NULL)
+        return EEXIST;
 
-    status = kdb_get_library_name(kcontext, &library);
-    if (library == NULL) {
-        k5_prependmsg(kcontext, status,
-                      _("Cannot initialize database library"));
-        goto clean_n_exit;
-    }
+    dal_handle = k5alloc(sizeof(*dal_handle), &ret);
+    if (dal_handle == NULL)
+        goto cleanup;
 
-    status = kdb_find_library(kcontext, library, &lib);
-    if (status)
-        goto clean_n_exit;
+    ret = find_library(kcontext, name, &lib);
+    if (ret)
+        goto cleanup;
 
     dal_handle->lib_handle = lib;
     kcontext->dal_handle = dal_handle;
+    lib = NULL;
+    dal_handle = NULL;
 
-clean_n_exit:
-    free(library);
+cleanup:
+    free(dal_handle);
+    if (lib != NULL)
+        kdb_free_library(lib);
+    return ret;
+}
 
-    if (status) {
-        free(dal_handle);
-        if (lib)
-            kdb_free_library(lib);
+krb5_error_code
+krb5_db_setup_lib_handle(krb5_context kcontext)
+{
+    char *library = NULL;
+    krb5_error_code ret;
+
+    ret = kdb_get_library_name(kcontext, &library);
+    if (library == NULL) {
+        k5_prependmsg(kcontext, ret, _("Cannot initialize database library"));
+        return ret;
     }
 
-    return status;
+    ret = krb5_db_load_module(kcontext, library);
+    free(library);
+    return ret;
 }
 
 static krb5_error_code
@@ -675,6 +682,8 @@ krb5_db_open(krb5_context kcontext, char **db_args, int mode)
         return status;
     status = v->init_module(kcontext, section, db_args, mode);
     free(section);
+    if (status)
+        (void)krb5_db_fini(kcontext);
     return status;
 }
 
@@ -702,6 +711,8 @@ krb5_db_create(krb5_context kcontext, char **db_args)
         return status;
     status = v->create(kcontext, section, db_args);
     free(section);
+    if (status)
+        (void)krb5_db_fini(kcontext);
     return status;
 }
 
@@ -786,27 +797,49 @@ krb5_db_unlock(krb5_context kcontext)
     return v->unlock(kcontext);
 }
 
+#define MAX_ALIAS_DEPTH 10
+
 krb5_error_code
 krb5_db_get_principal(krb5_context kcontext, krb5_const_principal search_for,
-                      unsigned int flags, krb5_db_entry **entry)
+                      unsigned int flags, krb5_db_entry **entry_out)
 {
     krb5_error_code status = 0;
     kdb_vftabl *v;
+    krb5_db_entry *entry;
+    krb5_principal alias_target;
+    int alias_depth = 0;
 
-    *entry = NULL;
+    *entry_out = NULL;
     status = get_vftabl(kcontext, &v);
     if (status)
         return status;
     if (v->get_principal == NULL)
         return KRB5_PLUGIN_OP_NOTSUPP;
-    status = v->get_principal(kcontext, search_for, flags, entry);
+
+    status = v->get_principal(kcontext, search_for, flags, &entry);
     if (status)
         return status;
 
-    /* Sort the keys in the db entry as some parts of krb5 expect it to be. */
-    if ((*entry)->key_data != NULL)
-        krb5_dbe_sort_key_data((*entry)->key_data, (*entry)->n_key_data);
+    /* Resolve any aliases up to the maximum depth. */
+    for (;;) {
+        status = krb5_dbe_read_alias(kcontext, entry, &alias_target);
+        if (status)
+            return status;
+        if (alias_target == NULL)
+            break;
+        krb5_db_free_principal(kcontext, entry);
+        status = (++alias_depth > MAX_ALIAS_DEPTH) ? KRB5_KDB_NOENTRY :
+            v->get_principal(kcontext, alias_target, flags, &entry);
+        krb5_free_principal(kcontext, alias_target);
+        if (status)
+            return status;
+    }
 
+    /* Sort the keys in the db entry as some parts of krb5 expect it to be. */
+    if (entry->key_data != NULL)
+        krb5_dbe_sort_key_data(entry->key_data, entry->n_key_data);
+
+    *entry_out = entry;
     return 0;
 }
 
@@ -847,7 +880,8 @@ krb5_db_free_principal(krb5_context kcontext, krb5_db_entry *entry)
 static void
 free_db_args(char **db_args)
 {
-    int i;
+    size_t i;
+
     if (db_args) {
         for (i = 0; db_args[i]; i++)
             free(db_args[i]);
@@ -860,7 +894,7 @@ extract_db_args_from_tl_data(krb5_context kcontext, krb5_tl_data **start,
                              krb5_int16 *count, char ***db_argsp)
 {
     char **db_args = NULL;
-    int db_args_size = 0;
+    size_t db_args_size = 0;
     krb5_tl_data *prev, *curr, *next;
     krb5_error_code status;
 
@@ -876,7 +910,8 @@ extract_db_args_from_tl_data(krb5_context kcontext, krb5_tl_data **start,
             /* Since this is expected to be NULL terminated string and
                this could come from any client, do a check before
                passing it to db.  */
-            if (((char *) curr->tl_data_contents)[curr->tl_data_length - 1] !=
+            if (curr->tl_data_length == 0 ||
+                ((char *) curr->tl_data_contents)[curr->tl_data_length - 1] !=
                 '\0') {
                 /* Not null terminated. Dangerous input.  */
                 status = EINVAL;
@@ -1024,6 +1059,7 @@ krb5_db_rename_principal(krb5_context kcontext, krb5_principal source,
     kdb_vftabl *v;
     krb5_error_code status;
     krb5_db_entry *entry;
+    krb5_boolean eq;
 
     status = get_vftabl(kcontext, &v);
     if (status)
@@ -1037,6 +1073,15 @@ krb5_db_rename_principal(krb5_context kcontext, krb5_principal source,
     if (v->rename_principal != krb5_db_def_rename_principal &&
         logging(kcontext))
         return KRB5_PLUGIN_OP_NOTSUPP;
+
+    /* Disallow the operation if source is an alias. */
+    status = krb5_db_get_principal(kcontext, source, 0, &entry);
+    if (status)
+        return status;
+    eq = krb5_principal_compare(kcontext, entry->princ, source);
+    krb5_db_free_principal(kcontext, entry);
+    if (!eq)
+        return KRB5_KDB_ALIAS_UNSUPPORTED;
 
     status = krb5_db_get_principal(kcontext, target, 0, &entry);
     if (status == 0) {
@@ -1445,8 +1490,11 @@ krb5_db_setup_mkey_name(krb5_context context, const char *keyname,
     if (asprintf(&fname, "%s%s%s", keyname, REALM_SEP_STRING, realm) < 0)
         return ENOMEM;
 
-    if ((retval = krb5_parse_name(context, fname, principal)))
+    retval = krb5_parse_name(context, fname, principal);
+    if (retval) {
+        free(fname);
         return retval;
+    }
     if (fullname)
         *fullname = fname;
     else
@@ -1699,6 +1747,7 @@ krb5_dbe_lookup_mkey_aux(krb5_context context, krb5_db_entry *entry,
     krb5_mkey_aux_node *head_data = NULL, *new_data = NULL,
         *prev_data = NULL;
     krb5_octet *curloc; /* current location pointer */
+    int sizeleft;       /* bytes left in the tl_data contents */
     krb5_error_code code;
 
     tl_data.tl_data_type = KRB5_TL_MKEY_AUX;
@@ -1709,6 +1758,10 @@ krb5_dbe_lookup_mkey_aux(krb5_context context, krb5_db_entry *entry,
         *mkey_aux_data_list = NULL;
         return (0);
     } else {
+        /* the record must be long enough to hold the version field */
+        if (tl_data.tl_data_length < 2)
+            return (KRB5_KDB_TRUNCATED_RECORD);
+
         /* get version to determine how to parse the data */
         krb5_kdb_decode_int16(tl_data.tl_data_contents, version);
         if (version == 1) {
@@ -1718,8 +1771,16 @@ krb5_dbe_lookup_mkey_aux(krb5_context context, krb5_db_entry *entry,
 
             /* curloc points to first tuple entry in the tl_data_contents */
             curloc = tl_data.tl_data_contents + sizeof(version);
+            sizeleft = tl_data.tl_data_length - sizeof(version);
 
-            while (curloc < (tl_data.tl_data_contents + tl_data.tl_data_length)) {
+            while (sizeleft > 0) {
+
+                /* each tuple entry starts with four 16-bit fields */
+                if (sizeleft < 8) {
+                    krb5_dbe_free_mkey_aux_list(context, head_data);
+                    return (KRB5_KDB_TRUNCATED_RECORD);
+                }
+                sizeleft -= 8;
 
                 new_data = (krb5_mkey_aux_node *) malloc(sizeof(krb5_mkey_aux_node));
                 if (new_data == NULL) {
@@ -1737,6 +1798,13 @@ krb5_dbe_lookup_mkey_aux(krb5_context context, krb5_db_entry *entry,
                 curloc += sizeof(krb5_ui_2);
                 krb5_kdb_decode_int16(curloc, new_data->latest_mkey.key_data_length[0]);
                 curloc += sizeof(krb5_ui_2);
+
+                if (sizeleft < new_data->latest_mkey.key_data_length[0]) {
+                    krb5_dbe_free_mkey_aux_list(context, head_data);
+                    free(new_data);
+                    return (KRB5_KDB_TRUNCATED_RECORD);
+                }
+                sizeleft -= new_data->latest_mkey.key_data_length[0];
 
                 new_data->latest_mkey.key_data_contents[0] = (krb5_octet *)
                     malloc(new_data->latest_mkey.key_data_length[0]);
@@ -1895,6 +1963,10 @@ krb5_dbe_lookup_actkvno(krb5_context context, krb5_db_entry *entry,
         head_data->act_time = 0; /* earliest time possible */
         head_data->act_kvno = earliest_kvno;
     } else {
+        /* the record must be long enough to hold the version field */
+        if (tl_data.tl_data_length < 2)
+            return (KRB5_KDB_TRUNCATED_RECORD);
+
         /* get version to determine how to parse the data */
         krb5_kdb_decode_int16(tl_data.tl_data_contents, version);
         if (version == 1) {
@@ -2264,6 +2336,10 @@ krb5_db_update_tl_data(krb5_context context, krb5_int16 *n_tl_datap,
     /* If necessary, chain a new record in the beginning and point at it.  */
 
     if (!tl_data) {
+        if (*n_tl_datap < 0 || *n_tl_datap >= INT16_MAX) {
+            free(tmp);
+            return EINVAL;
+        }
         tl_data = calloc(1, sizeof(*tl_data));
         if (tl_data == NULL) {
             free(tmp);
@@ -2590,34 +2666,6 @@ krb5_db_set_context(krb5_context context, void *db_context)
 }
 
 krb5_error_code
-krb5_db_sign_authdata(krb5_context kcontext, unsigned int flags,
-                      krb5_const_principal client_princ,
-                      krb5_const_principal server_princ, krb5_db_entry *client,
-                      krb5_db_entry *server, krb5_db_entry *header_server,
-                      krb5_db_entry *local_tgt, krb5_keyblock *client_key,
-                      krb5_keyblock *server_key, krb5_keyblock *header_key,
-                      krb5_keyblock *local_tgt_key, krb5_keyblock *session_key,
-                      krb5_timestamp authtime, krb5_authdata **tgt_auth_data,
-                      void *ad_info, krb5_data ***auth_indicators,
-                      krb5_authdata ***signed_auth_data)
-{
-    krb5_error_code status = 0;
-    kdb_vftabl *v;
-
-    *signed_auth_data = NULL;
-    status = get_vftabl(kcontext, &v);
-    if (status)
-        return status;
-    if (v->sign_authdata == NULL)
-        return KRB5_PLUGIN_OP_NOTSUPP;
-    return v->sign_authdata(kcontext, flags, client_princ, server_princ,
-                            client, server, header_server, local_tgt,
-                            client_key, server_key, header_key, local_tgt_key,
-                            session_key, authtime, tgt_auth_data, ad_info,
-                            auth_indicators, signed_auth_data);
-}
-
-krb5_error_code
 krb5_db_check_transited_realms(krb5_context kcontext,
                                const krb5_data *tr_contents,
                                const krb5_data *client_realm,
@@ -2750,7 +2798,7 @@ krb5_error_code
 krb5_db_allowed_to_delegate_from(krb5_context kcontext,
                                  krb5_const_principal client,
                                  krb5_const_principal server,
-                                 void *server_ad_info,
+                                 krb5_pac server_pac,
                                  const krb5_db_entry *proxy)
 {
     krb5_error_code ret;
@@ -2761,50 +2809,8 @@ krb5_db_allowed_to_delegate_from(krb5_context kcontext,
         return ret;
     if (v->allowed_to_delegate_from == NULL)
         return KRB5_PLUGIN_OP_NOTSUPP;
-    return v->allowed_to_delegate_from(kcontext, client, server,
-                                       server_ad_info, proxy);
-}
-
-krb5_error_code
-krb5_db_get_authdata_info(krb5_context kcontext, unsigned int flags,
-                          krb5_authdata **in_authdata,
-                          krb5_const_principal client_princ,
-                          krb5_const_principal server_princ,
-                          krb5_keyblock *server_key, krb5_keyblock *krbtgt_key,
-                          krb5_db_entry *krbtgt, krb5_timestamp authtime,
-                          void **ad_info_out, krb5_principal *client_out)
-{
-    krb5_error_code ret;
-    kdb_vftabl *v;
-
-    *ad_info_out = NULL;
-    if (client_out != NULL)
-        *client_out = NULL;
-
-    ret = get_vftabl(kcontext, &v);
-    if (ret)
-        return ret;
-    if (v->get_authdata_info == NULL)
-        return KRB5_PLUGIN_OP_NOTSUPP;
-    return v->get_authdata_info(kcontext, flags, in_authdata, client_princ,
-                                server_princ, server_key, krbtgt_key, krbtgt,
-                                authtime, ad_info_out, client_out);
-}
-
-void
-krb5_db_free_authdata_info(krb5_context kcontext, void *ad_info)
-{
-    krb5_error_code ret;
-    kdb_vftabl *v;
-
-    if (ad_info == NULL)
-        return;
-    ret = get_vftabl(kcontext, &v);
-    if (ret)
-        return;
-    if (v->free_authdata_info == NULL)
-        return;
-    v->free_authdata_info(kcontext, ad_info);
+    return v->allowed_to_delegate_from(kcontext, client, server, server_pac,
+                                       proxy);
 }
 
 void
@@ -2824,4 +2830,93 @@ krb5_dbe_sort_key_data(krb5_key_data *key_data, size_t key_data_length)
             j--;
         }
     }
+}
+
+krb5_error_code
+krb5_db_issue_pac(krb5_context context, unsigned int flags,
+                  krb5_db_entry *client, krb5_keyblock *replaced_reply_key,
+                  krb5_db_entry *server, krb5_db_entry *krbtgt,
+                  krb5_timestamp authtime, krb5_pac old_pac, krb5_pac new_pac,
+                  krb5_data ***auth_indicators)
+{
+    krb5_error_code ret;
+    kdb_vftabl *v;
+
+    ret = get_vftabl(context, &v);
+    if (ret)
+        return ret;
+    if (v->issue_pac == NULL)
+        return KRB5_PLUGIN_OP_NOTSUPP;
+    return v->issue_pac(context, flags, client, replaced_reply_key, server,
+                        krbtgt, authtime, old_pac, new_pac, auth_indicators);
+}
+
+krb5_error_code
+krb5_dbe_make_alias_entry(krb5_context context, krb5_const_principal alias,
+                          krb5_const_principal target, krb5_db_entry **out)
+{
+    krb5_error_code ret;
+    krb5_principal princ = NULL;
+    char *target_str = NULL;
+    krb5_tl_data *tl = NULL;
+    krb5_db_entry *ent;
+
+    *out = NULL;
+
+    ret = krb5_copy_principal(context, alias, &princ);
+    if (ret)
+        goto cleanup;
+
+    ret = krb5_unparse_name(context, target, &target_str);
+    if (ret)
+        goto cleanup;
+    tl = k5alloc(sizeof(*tl), &ret);
+    if (tl == NULL)
+        goto cleanup;
+    tl->tl_data_next = NULL;
+    tl->tl_data_type = KRB5_TL_ALIAS_TARGET;
+    tl->tl_data_length = strlen(target_str) + 1;
+    tl->tl_data_contents = (uint8_t *)target_str;
+
+    ent = k5alloc(sizeof(*ent), &ret);
+    if (ent == NULL)
+        goto cleanup;
+    ent->len = KRB5_KDB_V1_BASE_LENGTH;
+    ent->attributes = KRB5_KDB_DISALLOW_ALL_TIX;
+    ent->princ = princ;
+    ent->tl_data = tl;
+    ent->n_tl_data = 1;
+    princ = NULL;
+    target_str = NULL;
+    tl = NULL;
+    *out = ent;
+
+cleanup:
+    krb5_free_principal(context, princ);
+    krb5_free_unparsed_name(context, target_str);
+    free(tl);
+    return ret;
+}
+
+krb5_error_code
+krb5_dbe_read_alias(krb5_context context, krb5_db_entry *entry,
+                    krb5_principal *target_out)
+{
+    krb5_error_code ret;
+    krb5_tl_data tl;
+
+    *target_out = NULL;
+
+    tl.tl_data_type = KRB5_TL_ALIAS_TARGET;
+    ret = krb5_dbe_lookup_tl_data(context, entry, &tl);
+    if (ret)
+        return ret;
+
+    if (tl.tl_data_length == 0)
+        return 0;
+
+    if (tl.tl_data_contents[tl.tl_data_length - 1] != '\0')
+        return KRB5_KDB_TRUNCATED_RECORD;
+
+    return krb5_parse_name(context, (char *)tl.tl_data_contents, target_out);
 }

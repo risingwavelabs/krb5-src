@@ -14,16 +14,15 @@
 // limitations under the License.
 
 use std::env;
-#[cfg(unix)]
-use std::ffi::OsString;
 use std::fs;
-use std::io::{stderr, Write};
 #[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::io::{stderr, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
 use std::str;
-
-use duct::cmd;
 
 struct Metadata {
     host: String,
@@ -33,32 +32,67 @@ struct Metadata {
 }
 
 impl Metadata {
+    #[cfg(unix)]
     fn is_cross_compiling(&self) -> bool {
         self.host != self.target
     }
 
+    #[cfg(unix)]
     fn get_target_env(&self, name: &str) -> Option<String> {
         if self.is_cross_compiling() {
-            env::var(format!("{}_{}", name, self.target.replace("-", "_"))).ok()
+            env::var(format!("{}_{}", name, self.target.replace('-', "_"))).ok()
         } else {
             env::var(name).ok()
         }
     }
+
+    #[cfg(unix)]
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(&self.build_dir);
+        for name in &["CC", "AR"] {
+            if let Some(value) = self.get_target_env(name) {
+                cmd.env(name, value);
+            }
+        }
+        cmd
+    }
 }
 
-trait DuctExpressionExt: Sized {
-    fn set_target_env_vars(self, metadata: &Metadata) -> Self;
+fn run(cmd: &mut Command) {
+    let status = cmd
+        .status()
+        .unwrap_or_else(|err| panic!("failed to run {:?}: {}", cmd, err));
+    assert!(status.success(), "{:?} failed with {}", cmd, status);
 }
 
-impl DuctExpressionExt for duct::Expression {
-    fn set_target_env_vars(mut self, metadata: &Metadata) -> Self {
-        if let Some(target_cc) = metadata.get_target_env("CC") {
-            self = self.env("CC", target_cc)
-        }
-        if let Some(target_ar) = metadata.get_target_env("AR") {
-            self = self.env("AR", target_ar)
-        }
-        self
+fn validate_prebuilt(prefix: &Path, install_dir: &Path, stamp: &str) {
+    assert!(
+        prefix.is_absolute(),
+        "KRB5_SRC_PREBUILT must be an absolute path"
+    );
+    assert_ne!(
+        prefix, install_dir,
+        "use a separate copy of the install directory"
+    );
+    println!("cargo:rerun-if-changed={}", prefix.display());
+    let id = fs::read_to_string(prefix.join(".krb5-src"))
+        .expect("KRB5_SRC_PREBUILT must contain a completed krb5-src install");
+    assert_eq!(id, stamp, "incompatible KRB5_SRC_PREBUILT");
+    for file in [
+        "include/krb5.h",
+        "include/gssapi/gssapi.h",
+        "lib/libgssapi_krb5.a",
+        "lib/libkrb5.a",
+        "lib/libk5crypto.a",
+        "lib/libcom_err.a",
+        "lib/libkrb5support.a",
+    ] {
+        assert!(
+            prefix.join(file).is_file(),
+            "missing {} in KRB5_SRC_PREBUILT",
+            file
+        );
     }
 }
 
@@ -71,9 +105,47 @@ fn main() {
         install_dir: out_dir.join("install"),
     };
 
+    // Only local default-feature dev builds may use a developer-supplied install.
+    let local_dev = cfg!(unix)
+        && metadata.host == metadata.target
+        && env::var("PROFILE").as_deref() == Ok("debug")
+        && !cfg!(any(
+            feature = "nls",
+            feature = "binaries",
+            feature = "openssl-sys"
+        ));
+    let stamp = format!(
+        "MIT krb5 {} {}",
+        include_str!("krb5/VERSION").trim(),
+        metadata.target
+    );
+    if local_dev {
+        println!("cargo:rerun-if-env-changed=KRB5_SRC_PREBUILT");
+        if let Some(prefix) = env::var_os("KRB5_SRC_PREBUILT") {
+            let prefix = PathBuf::from(prefix);
+            validate_prebuilt(&prefix, &metadata.install_dir, &stamp);
+            println!("cargo:root={}", prefix.display());
+            return;
+        }
+        println!("cargo:rerun-if-changed=krb5/src");
+        for name in &[
+            "CC",
+            "AR",
+            "CPPFLAGS",
+            "CFLAGS",
+            "SDKROOT",
+            "MACOSX_DEPLOYMENT_TARGET",
+        ] {
+            println!("cargo:rerun-if-env-changed={}", name);
+        }
+    }
+
     fs::create_dir_all(&metadata.build_dir).expect("failed to create build dir");
     fs::create_dir_all(&metadata.install_dir).expect("failed to create install dir");
     build(&metadata);
+    if local_dev {
+        fs::write(metadata.install_dir.join(".krb5-src"), stamp).expect("write install identity");
+    }
 
     println!("cargo:root={}", metadata.install_dir.display());
 }
@@ -83,10 +155,10 @@ fn build(metadata: &Metadata) {
     // Configure.
 
     {
-        let mut cppflags = env::var("CPPFLAGS").ok().unwrap_or_else(String::new);
-        let mut cflags = env::var("CFLAGS").ok().unwrap_or_else(String::new);
+        let mut cppflags = env::var("CPPFLAGS").unwrap_or_default();
+        let mut cflags = env::var("CFLAGS").unwrap_or_default();
 
-        // Kerberos 1.19.2 uses pre-C23 function declarations. Keep the dialect
+        // Keep the C dialect used for the bundled Kerberos sources
         // local to this build instead of changing CFLAGS for other crates.
         // Static libraries also need position-independent code.
         cflags += " -std=gnu17 -fPIC";
@@ -116,13 +188,14 @@ fn build(metadata: &Metadata) {
             configure_args.push(format!("--host={}", metadata.target));
         }
 
-        let configure_path = Path::new("krb5").join("src").join("configure");
-
-        let configure = cmd(configure_path, &configure_args)
-            .dir(&metadata.build_dir)
-            .set_target_env_vars(metadata)
-            .env_remove("CONFIG_SITE");
-        let configure_output = configure.stderr_capture().unchecked().run().unwrap();
+        let configure_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("krb5/src/configure");
+        let configure_output = metadata
+            .command(configure_path)
+            .args(&configure_args)
+            .env_remove("CONFIG_SITE")
+            .stdout(Stdio::inherit())
+            .output()
+            .expect("failed to run configure");
         let _ = stderr().write_all(&configure_output.stderr);
         if !configure_output.status.success() && metadata.is_cross_compiling() {
             if let Ok(s) = str::from_utf8(&configure_output.stderr) {
@@ -143,43 +216,27 @@ fn build(metadata: &Metadata) {
                     eprintln!("set ac_cv_printf_positional={{yes|no}} in the environment to skip this test");
                 }
             }
-            panic!("configure failed");
         }
+        assert!(configure_output.status.success(), "configure failed");
     }
 
     // Make.
     {
-        let mut make_flags = OsString::new();
-        let mut make_args = vec![];
-        if let Ok(s) = env::var("NUM_JOBS") {
-            match env::var_os("CARGO_MAKEFLAGS") {
-                // Only do this on non-windows and non-bsd
-                // On Windows, we could be invoking make instead of
-                // mingw32-make which doesn't work with our jobserver
-                // bsdmake also does not work with our job server
-                Some(ref s)
-                    if !(cfg!(windows)
-                        || cfg!(target_os = "openbsd")
-                        || cfg!(target_os = "netbsd")
-                        || cfg!(target_os = "freebsd")
-                        || cfg!(target_os = "bitrig")
-                        || cfg!(target_os = "dragonflybsd")) =>
-                {
-                    make_flags = s.clone()
-                }
-
-                // This looks like `make`, let's hope it understands `-jN`.
-                _ => make_args.push(format!("-j{}", s)),
-            }
-        }
+        // Use Cargo's jobserver with GNU make. BSD make does not support it.
+        let make_flags = if cfg!(any(
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+        )) {
+            Default::default()
+        } else {
+            env::var_os("CARGO_MAKEFLAGS").unwrap_or_default()
+        };
 
         // Hack our way through building just the libraries, and not any of the
         // utility programs. This avoids a dependency on Yacc.
-        cmd!("make", "install-mkdirs")
-            .dir(&metadata.build_dir)
-            .set_target_env_vars(metadata)
-            .run()
-            .expect("install-mkdirs failed");
+        run(metadata.command("make").arg("install-mkdirs"));
         for dir in &[
             "util/support",
             "util/et",
@@ -193,12 +250,11 @@ fn build(metadata: &Metadata) {
             "clients",
         ] {
             for target in &["all", "install"] {
-                cmd!("make", target)
-                    .dir(metadata.build_dir.join(dir))
-                    .set_target_env_vars(metadata)
-                    .env("MAKEFLAGS", &make_flags)
-                    .run()
-                    .unwrap_or_else(|_| panic!("make failed in {}", dir));
+                run(metadata
+                    .command("make")
+                    .arg(target)
+                    .current_dir(metadata.build_dir.join(dir))
+                    .env("MAKEFLAGS", &make_flags));
             }
         }
     }
@@ -213,33 +269,25 @@ fn build(metadata: &Metadata) {
     // The Windows build system doesn't seem to support out-of-tree builds, so
     // copy the source tree into the build directory since we're not allowed to
     // build in the checkout directly.
-    let output = cmd!("robocopy", "krb5\\src", &metadata.build_dir, "/s", "/e")
-        .unchecked()
-        .run()
-        .unwrap_or_else(|e| panic!("copying source tree failed: {}", e));
-    // https://docs.microsoft.com/en-us/troubleshoot/windows-server/backup-and-storage/return-codes-used-robocopy-utility
-    if !matches!(output.status.code(), Some(0..=7)) {
-        panic!("copying source tree failed: {:?}", output);
+    let status = Command::new("robocopy")
+        .arg("krb5\\src")
+        .arg(&metadata.build_dir)
+        .args(["/s", "/e"])
+        .status()
+        .expect("copying source tree failed");
+    // Robocopy uses exit codes 0 through 7 for successful copies.
+    if !matches!(status.code(), Some(0..=7)) {
+        panic!("copying source tree failed: {}", status);
     }
 
-    let nmake = |args: &[&str]| {
-        cmd("nmake", args)
-            .dir(&metadata.build_dir)
-            .env("KRB_INSTALL_DIR", &metadata.install_dir)
-    };
-
-    // Prepare Windows Makefile.
-    nmake(&["-f", "Makefile.in", "prep-windows"])
-        .run()
-        .unwrap_or_else(|e| panic!("nmake prep failed: {}", e));
-
-    // Build.
-    nmake(&[])
-        .run()
-        .unwrap_or_else(|e| panic!("nmake build failed: {}", e));
-
-    // Install.
-    nmake(&["install"])
-        .run()
-        .unwrap_or_else(|e| panic!("nmake install failed: {}", e));
+    for args in [
+        &["-f", "Makefile.in", "prep-windows"][..],
+        &[],
+        &["install"],
+    ] {
+        run(Command::new("nmake")
+            .args(args)
+            .current_dir(&metadata.build_dir)
+            .env("KRB_INSTALL_DIR", &metadata.install_dir));
+    }
 }
